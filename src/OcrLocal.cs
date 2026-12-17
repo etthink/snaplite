@@ -21,6 +21,107 @@ namespace SnapLite
         public RectangleF Bounds;
     }
 
+    /// <summary>把 OCR 词条按版面还原成自然阅读顺序；截图直接取字与贴图“复制全部”共用。</summary>
+    static class OcrTextLayout
+    {
+        public static List<List<OcrItem>> GroupRows(IEnumerable<OcrItem> source)
+        {
+            var rows = new List<List<OcrItem>>();
+            var valid = new List<OcrItem>();
+            if (source != null)
+            {
+                foreach (var it in source)
+                {
+                    if (it == null || it.Text == null || it.Text.Trim().Length == 0) continue;
+                    if (it.Bounds.Width <= 0.5f || it.Bounds.Height <= 0.5f) continue;
+                    valid.Add(it);
+                }
+            }
+            // 垂直中心给出全序，再按行聚类、行内按 X 排序，避免容差比较器不满足传递性。
+            valid.Sort(delegate(OcrItem a, OcrItem b)
+            {
+                float ay = a.Bounds.Y + a.Bounds.Height / 2f;
+                float by = b.Bounds.Y + b.Bounds.Height / 2f;
+                int c = ay.CompareTo(by);
+                if (c != 0) return c;
+                return a.Bounds.X.CompareTo(b.Bounds.X);
+            });
+            var centers = new List<float>();
+            var heights = new List<float>();
+            foreach (var it in valid)
+            {
+                float cy = it.Bounds.Y + it.Bounds.Height / 2f;
+                int last = rows.Count - 1;
+                if (last < 0 || Math.Abs(cy - centers[last]) > Math.Max(it.Bounds.Height, heights[last]) * 0.55f)
+                {
+                    rows.Add(new List<OcrItem> { it });
+                    centers.Add(cy);
+                    heights.Add(it.Bounds.Height);
+                }
+                else
+                {
+                    rows[last].Add(it);
+                    centers[last] += (cy - centers[last]) / rows[last].Count;
+                    if (it.Bounds.Height > heights[last]) heights[last] = it.Bounds.Height;
+                }
+            }
+            foreach (var row in rows)
+            {
+                row.Sort(delegate(OcrItem a, OcrItem b)
+                {
+                    int c = a.Bounds.X.CompareTo(b.Bounds.X);
+                    if (c != 0) return c;
+                    return a.Bounds.Y.CompareTo(b.Bounds.Y);
+                });
+            }
+            return rows;
+        }
+
+        public static bool WordChar(char c)
+        {
+            return c < 128 && (char.IsLetterOrDigit(c) || c == '%' || c == '.' || c == ')' || c == ']' || c == '/');
+        }
+
+        public static bool IsCjk(char c)
+        {
+            return (c >= 0x3400 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF00 && c <= 0xFFEF);
+        }
+
+        public static bool MixedBoundary(char a, char b)
+        {
+            bool asciiA = a < 128 && char.IsLetterOrDigit(a);
+            bool asciiB = b < 128 && char.IsLetterOrDigit(b);
+            return (asciiA && IsCjk(b)) || (IsCjk(a) && asciiB);
+        }
+
+        public static string JoinLines(IEnumerable<OcrItem> source)
+        {
+            var sb = new StringBuilder();
+            foreach (var row in GroupRows(source))
+            {
+                if (sb.Length > 0) sb.Append("\r\n");
+                OcrItem prev = null;
+                foreach (var it in row)
+                {
+                    string t = it.Text.Trim();
+                    if (prev != null)
+                    {
+                        float gap = it.Bounds.Left - prev.Bounds.Right;
+                        float height = Math.Min(prev.Bounds.Height, it.Bounds.Height);
+                        string pt = prev.Text.Trim();
+                        bool visualGap = gap > Math.Max(2f, height * 0.28f);
+                        bool wordBreak = pt.Length > 0 && WordChar(pt[pt.Length - 1]) && WordChar(t[0]);
+                        bool mixed = pt.Length > 0 && MixedBoundary(pt[pt.Length - 1], t[0]);
+                        if (visualGap || wordBreak || mixed) sb.Append(' ');
+                    }
+                    sb.Append(t);
+                    prev = it;
+                }
+            }
+            return sb.ToString();
+        }
+    }
+
     /// <summary>本地 RapidOCR（PP-OCRv6）服务客户端：常驻 127.0.0.1:57321</summary>
     static class LocalOcr
     {

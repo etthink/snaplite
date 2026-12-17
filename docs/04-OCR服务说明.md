@@ -44,14 +44,14 @@ SnapLite 的图内选字由本机 Python 子进程完成，引擎是 RapidOCR（
 
 ### GET /shutdown
 
-回答 `{"ok": true}` 后触发 `serve_forever` 退出，用于托盘「释放识别引擎」和退出程序。
+回答 `{"ok": true}` 后触发 `serve_forever` 退出，用于退出程序时清理本地 OCR 子进程。托盘不再保留手动「释放识别引擎」入口。
 
 ## 三、客户端与生命周期（OcrLocal.cs）
 
 | 方法 | 行为 |
 | --- | --- |
 | `EnsureRunning()` | 探活；需要时启动本地 `pythonw.exe server.py` 并轮询等待，供 `StartOcr` 识别调用，同时清除“已释放”标记 |
-| `WarmIfAllowed()` | 启动 10 秒后的后台预热；用户若已点「释放识别引擎」，不再重新拉起 |
+| `WarmIfAllowed()` | 启动 10 秒后的后台预热；已被 `Shutdown()` 标记释放时不再重新拉起 |
 | `RecognizeItems(bmp, ...)` | 位图转 PNG → `POST /ocr`（超时 120 秒）→ 解析为 `List<OcrItem>` |
 | `Shutdown()` | 标记释放、请求 `/shutdown`、确认端口关闭；若超时则兜底结束本项目路径下的 `pythonw.exe` |
 | `KillServer()` | 按项目运行时 `pythonw.exe` 的完整路径（或本次启动的 PID）精确结束进程，不会碰其他 Python 程序 |
@@ -62,7 +62,12 @@ SnapLite 的图内选字由本机 Python 子进程完成，引擎是 RapidOCR（
 - 退出程序最多等清理线程 7 秒；正常优雅关闭不到 1 秒，服务繁忙时仍走进程兜底。
 - 不生成单文件大 exe，不做运行时解压；`SnapLite.exe` 始终直接调用同级 `ocr\` 下的便携 Python，整个文件夹可整体搬移。
 
-`OcrWrap.Recognize` 是旧的识别结果窗口使用的入口：先调 `LocalOcr`，失败再试 Windows 自带 OCR。当前贴图选字必须拿到坐标，所以 `PinForm.StartOcr` 直接调 `LocalOcr.RecognizeItems`，不会走没有字符坐标的系统 OCR。
+当前有两条直接入口，均只调用本地 RapidOCR，不再有系统 OCR 兜底或旧结果窗：
+
+- `PinForm.StartOcr()`：贴图后自动识别，保留坐标供鼠标逐字拖选，`Shift+C` 或菜单可复制全部。
+- `CaptureForm.DoOcrCopy()`：编辑工具栏 OCR 图标，把当前截图（含标注）识别并按版面整理后直接复制到剪贴板，编辑窗不关闭。
+
+`OcrTextLayout.GroupRows()` 负责过滤空词条、按垂直中心全序排序、动态聚类行、行内按 X 排序；`JoinLines()` 在行间加换行，同一行词条间按视觉间隙、ASCII 词连接或中英文边界补空格。贴图字符模型和两条复制路径共用这套逻辑，避免逐词条硬换行或中英文粘连。
 
 ## 四、第一次识别为什么慢
 
@@ -94,4 +99,4 @@ Invoke-RestMethod http://127.0.0.1:57321/shutdown
 | OCR 报模块导入错误 | 运行时缺文件或被裁剪坏；从完整 `ocr\` 重新打包/部署 |
 | `/ping` 连不上 | 手动用 `ocr\python\python.exe ocr\server.py` 在前台运行看错误输出 |
 | 端口被占 | `Get-NetTCPConnection -LocalPort 57321` 或 `netstat -ano | findstr 57321` 查进程 |
-| 释放后要等很久才识别 | 本版已修复；确认运行的是新编译的约 62 KB 的 `SnapLite.exe` |
+| 直接取字少空格/乱换行 | 确认运行的是约 61 KB 的最新 `SnapLite.exe`；本版已用 `OcrTextLayout` 统一整理自然段落 |

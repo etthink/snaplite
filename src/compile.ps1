@@ -8,8 +8,6 @@ $ErrorActionPreference = 'Continue'
 
 $d = $PSScriptRoot
 $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-$gac = "C:\Windows\Microsoft.NET\assembly\GAC_MSIL\System.Runtime.WindowsRuntime\v4.0_4.0.0.0__b77a5c561934e089\System.Runtime.WindowsRuntime.dll"
-$md = "C:\Windows\System32\WinMetadata"
 
 if (-not (Test-Path $csc)) { "找不到 csc.exe：$csc"; exit 1 }
 
@@ -17,22 +15,11 @@ $list = @(
   "/nologo", "/target:winexe", "/optimize+", "/platform:anycpu",
   "/out:$d\SnapLite.exe",
   "/r:System.dll", "/r:System.Core.dll", "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll",
-  "/r:C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Web.Extensions.dll",
-  "/r:$gac"
+  "/r:C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Web.Extensions.dll"
 )
-# WinRT 元数据（系统 OCR 兜底用），缺哪个跳过哪个
-foreach ($f in @("Windows.Foundation.winmd","Windows.Foundation.Collections.winmd","Windows.Media.winmd","Windows.Globalization.winmd","Windows.Graphics.winmd","Windows.Storage.winmd","Windows.Storage.Streams.winmd","Windows.UI.winmd")) {
-  if (Test-Path "$md\$f") { $list += "/r:$md\$f" }
-}
-# GAC 门面程序集
-foreach ($f in @("System.Runtime","System.Runtime.Extensions","System.ObjectModel","System.Threading.Tasks","System.Runtime.InteropServices.WindowsRuntime")) {
-  $g = Get-ChildItem "C:\Windows\Microsoft.NET\assembly\GAC_MSIL\$f" -Recurse -Filter "$f.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($g) { $list += "/r:" + $g.FullName }
-}
 if (Test-Path "$d\app.ico") { $list += "/win32icon:$d\app.ico" }
 
 $list += "$d\SnapLite.cs"
-$list += "$d\Ocr.cs"
 $list += "$d\OcrLocal.cs"
 
 & $csc $list

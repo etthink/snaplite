@@ -205,11 +205,6 @@ namespace SnapLite
             Tray.ShowBalloonTip(2000, title, text, ToolTipIcon.None);
         }
 
-        static string SaveDir
-        {
-            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "轻截"); }
-        }
-
         static Icon BuildIcon()
         {
             using (var bmp = new Bitmap(32, 32))
@@ -294,27 +289,7 @@ namespace SnapLite
 
             menu.Items.Add(new ToolStripSeparator());
 
-            var miDir = new ToolStripMenuItem("打开保存文件夹");
-            miDir.Click += delegate
-            {
-                try { Directory.CreateDirectory(SaveDir); Process.Start(SaveDir); } catch { }
-            };
-            menu.Items.Add(miDir);
-
-            var miUnload = new ToolStripMenuItem("释放识别引擎（省内存）");
-            miUnload.Click += delegate
-            {
-                ThreadPool.QueueUserWorkItem(delegate
-                {
-                    bool ok = LocalOcr.Shutdown();
-                    Notify("已释放识别引擎", ok ? "下次选字会自动重新加载" : "服务未在运行");
-                });
-            };
-            menu.Items.Add(miUnload);
-
-            menu.Items.Add(new ToolStripSeparator());
-
-            var miExit = new ToolStripMenuItem("退出并结束进程");
+            var miExit = new ToolStripMenuItem("退出");
             miExit.Click += delegate { ExitApp(); };
             menu.Items.Add(miExit);
 
@@ -371,69 +346,21 @@ namespace SnapLite
             {
                 if (Clipboard.ContainsImage())
                 {
-                    var img = Clipboard.GetImage();
-                    if (img != null)
+                    using (var raw = Clipboard.GetImage())
                     {
-                        var f = new PinForm(new Bitmap(img));
-                        f.Show();
-                        return;
+                        if (raw != null)
+                        {
+                            var f = new PinForm(new Bitmap(raw));
+                            f.Show();
+                            return;
+                        }
                     }
                 }
-                if (Clipboard.ContainsText())
-                {
-                    string t = Clipboard.GetText();
-                    if (t.Length > 0)
-                    {
-                        var f = new PinForm(RenderText(t));
-                        f.Show();
-                        return;
-                    }
-                }
-                Notify("贴图", "剪贴板里没有图片或文字。");
+                Notify("贴图", "剪贴板里没有图片。");
             }
             catch (Exception ex)
             {
                 Notify("贴图失败", ex.Message);
-            }
-        }
-
-        static Bitmap RenderText(string text)
-        {
-            float s = Program.Scale;
-            using (var font = new Font("Microsoft YaHei UI", 11f))
-            {
-                int maxW = (int)(600 * s);
-                var lines = text.Replace("\r\n", "\n").Split('\n');
-                int w = 0, h = 0;
-                var measured = new List<SizeF>();
-                using (var bmp = new Bitmap(10, 10))
-                using (var g = Graphics.FromImage(bmp))
-                {
-                    // MeasureString 在给定 maxW 时会计算自动换行后的实际高度。
-                    foreach (var ln in lines)
-                    {
-                        var sz = g.MeasureString(ln.Length == 0 ? " " : ln, font, maxW);
-                        measured.Add(sz);
-                        if ((int)Math.Ceiling(sz.Width) > w) w = (int)Math.Ceiling(sz.Width);
-                        h += (int)Math.Ceiling(sz.Height);
-                    }
-                }
-
-                int pad = (int)(12 * s);
-                var outBmp = new Bitmap(Math.Max(w + pad * 2, 60), Math.Max(h + pad * 2, 40));
-                using (var g2 = Graphics.FromImage(outBmp))
-                {
-                    g2.Clear(Color.White);
-                    g2.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-                    float y = pad;
-                    for (int i = 0; i < lines.Length; i++)
-                    {
-                        // 绘制框固定为 maxW，与测量时的换行宽度一致；高度按实际行数分配。
-                        g2.DrawString(lines[i], font, Brushes.Black, new RectangleF(pad, y, maxW, measured[i].Height + 2f));
-                        y += measured[i].Height;
-                    }
-                }
-                return outBmp;
             }
         }
     }
@@ -511,6 +438,9 @@ namespace SnapLite
         readonly List<BarItem> barItems = new List<BarItem>();
         Rectangle barRect = Rectangle.Empty;
         int hoverIndex = -1;
+        Point cursorPos = new Point(-1, -1);
+        bool cursorInside;
+        bool ocrBusy;
 
         public CaptureForm(Bitmap shot, Rectangle virtScreen)
         {
@@ -618,16 +548,17 @@ namespace SnapLite
 
             if (selecting)
             {
-                using (var dim = new SolidBrush(Color.FromArgb(110, 0, 0, 0)))
+                using (var dim = new SolidBrush(Color.FromArgb(116, 12, 16, 24)))
                     g.FillRectangle(dim, 0, 0, Width, Height);
 
                 if (!mouseDown && winHit != Rectangle.Empty)
                 {
                     var r = ToClientRect(winHit);
-                    using (var b = new SolidBrush(Color.FromArgb(50, 0x2B, 0x6C, 0xF0)))
+                    using (var b = new SolidBrush(Color.FromArgb(34, 0x2B, 0x6C, 0xF0)))
                         g.FillRectangle(b, r);
-                    using (var p = new Pen(Color.FromArgb(0x2B, 0x6C, 0xF0), 2 * s))
-                        g.DrawRectangle(p, r.X, r.Y, r.Width, r.Height);
+                    using (var p = new Pen(Color.FromArgb(0x2B, 0x6C, 0xF0), 2f * s))
+                        g.DrawRectangle(p, r.X + 1, r.Y + 1, r.Width - 2, r.Height - 2);
+                    DrawSizeTag(g, r, winHit.Width, winHit.Height);
                 }
 
                 if (hasSel && sel.Width > 0 && sel.Height > 0)
@@ -637,15 +568,32 @@ namespace SnapLite
                     g.SetClip(r);
                     g.DrawImage(screen, 0, 0, Width, Height);
                     g.Restore(st);
-                    using (var p = new Pen(Color.White, 1.4f))
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    using (var p = new Pen(Color.FromArgb(0x2B, 0x6C, 0xF0), 1.6f * s))
                         g.DrawRectangle(p, r.X, r.Y, r.Width, r.Height);
-                    for (int i = 0; i < 4; i++)
+                    float hs = 7f * s;
+                    PointF[] handles = new PointF[] {
+                        new PointF(r.Left, r.Top), new PointF(r.Left + r.Width / 2f, r.Top), new PointF(r.Right, r.Top),
+                        new PointF(r.Right, r.Top + r.Height / 2f), new PointF(r.Right, r.Bottom),
+                        new PointF(r.Left + r.Width / 2f, r.Bottom), new PointF(r.Left, r.Bottom), new PointF(r.Left, r.Top + r.Height / 2f)
+                    };
+                    using (var edge = new Pen(Color.FromArgb(0x2B, 0x6C, 0xF0), 1.2f * s))
+                    using (var fill = new SolidBrush(Color.White))
                     {
-                        float hx = (i % 2 == 0) ? r.Left : r.Right;
-                        float hy = (i < 2) ? r.Top : r.Bottom;
-                        g.FillRectangle(Brushes.White, hx - 3 * s, hy - 3 * s, 6 * s, 6 * s);
+                        foreach (var hpt in handles)
+                        {
+                            RectangleF hr = new RectangleF(hpt.X - hs / 2f, hpt.Y - hs / 2f, hs, hs);
+                            using (var hp = Native.RoundRect(hr, 1.8f * s))
+                            {
+                                g.FillPath(fill, hp);
+                                g.DrawPath(edge, hp);
+                            }
+                        }
                     }
+                    g.SmoothingMode = SmoothingMode.None;
+                    DrawSizeTag(g, r, sel.Width, sel.Height);
                 }
+                DrawMagnifier(g);
             }
             else
             {
@@ -669,6 +617,99 @@ namespace SnapLite
 
                 DrawBar(g);
             }
+        }
+
+        void DrawSizeTag(Graphics g, Rectangle r, int w, int h)
+        {
+            string label = w + " × " + h;
+            var oldMode = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var sz = g.MeasureString(label, labelFont);
+            float padX = 7f * s, padY = 2.5f * s;
+            float tw = (float)Math.Ceiling(sz.Width + padX * 2f);
+            float th = (float)Math.Ceiling(labelFont.GetHeight(g) + padY * 2f);
+            float tx = r.X;
+            float ty = r.Y - th - 6f * s;
+            if (ty < 4f * s) ty = r.Y + 6f * s;
+            if (tx + tw > Width - 4f * s) tx = Width - tw - 4f * s;
+            if (tx < 4f * s) tx = 4f * s;
+            RectangleF pill = new RectangleF(tx, ty, tw, th);
+            using (var path = Native.RoundRect(pill, 4f * s))
+            using (var bg = new SolidBrush(Color.FromArgb(225, 26, 30, 38)))
+                g.FillPath(bg, path);
+            using (var sf = new StringFormat())
+            {
+                sf.Alignment = StringAlignment.Center;
+                sf.LineAlignment = StringAlignment.Center;
+                g.DrawString(label, labelFont, Brushes.White, pill, sf);
+            }
+            g.SmoothingMode = oldMode;
+        }
+
+        // PixPin 式放大镜：取原始屏幕像素放大，显示十字定位和当前像素的坐标、RGB。
+        void DrawMagnifier(Graphics g)
+        {
+            if (!selecting || !cursorInside || cursorPos.X < 0 || cursorPos.Y < 0) return;
+            int zoom = 6;
+            int lens = Math.Max(72, (int)(114 * s) / zoom * zoom);
+            int srcSide = lens / zoom;
+            int px = Math.Max(0, Math.Min(screen.Width - 1, cursorPos.X));
+            int py = Math.Max(0, Math.Min(screen.Height - 1, cursorPos.Y));
+            int srcLeft = Math.Max(0, Math.Min(screen.Width - srcSide, px - srcSide / 2));
+            int srcTop = Math.Max(0, Math.Min(screen.Height - srcSide, py - srcSide / 2));
+            int gap = (int)(16 * s);
+            int infoH = (int)(25 * s);
+            int lx = cursorPos.X + gap;
+            int ly = cursorPos.Y + gap;
+            if (lx + lens > Width - 8 * s) lx = cursorPos.X - gap - lens;
+            if (ly + lens + (int)(5 * s) + infoH > Height - 8 * s) ly = cursorPos.Y - gap - lens - infoH - (int)(5 * s);
+            lx = Math.Max(8, Math.Min(Width - lens - 8, lx));
+            ly = Math.Max(8, Math.Min(Height - lens - infoH - 5 - 8, ly));
+
+            Color sample = screen.GetPixel(px, py);
+            string info = (px + vs.Left) + ", " + (py + vs.Top) + "  RGB(" + sample.R + ", " + sample.G + ", " + sample.B + ")";
+            var oldMode = g.SmoothingMode;
+            var oldInterp = g.InterpolationMode;
+            var oldOffset = g.PixelOffsetMode;
+            Rectangle lensRect = new Rectangle(lx, ly, lens, lens);
+            using (var lensPath = Native.RoundRect(lensRect, 8f * s))
+            {
+                var state = g.Save();
+                g.SetClip(lensPath, CombineMode.Intersect);
+                g.SmoothingMode = SmoothingMode.None;
+                g.InterpolationMode = InterpolationMode.NearestNeighbor;
+                g.PixelOffsetMode = PixelOffsetMode.Half;
+                g.DrawImage(screen, lensRect, new Rectangle(srcLeft, srcTop, srcSide, srcSide), GraphicsUnit.Pixel);
+                float cellX = lx + (px - srcLeft) * zoom;
+                float cellY = ly + (py - srcTop) * zoom;
+                using (var guide = new Pen(Color.FromArgb(225, 0x2B, 0x6C, 0xF0), 1.4f * s))
+                {
+                    g.DrawLine(guide, cellX + zoom / 2f, ly, cellX + zoom / 2f, ly + lens);
+                    g.DrawLine(guide, lx, cellY + zoom / 2f, lx + lens, cellY + zoom / 2f);
+                }
+                using (var cellPen = new Pen(Color.White, 1.3f * s))
+                    g.DrawRectangle(cellPen, cellX, cellY, zoom, zoom);
+                g.Restore(state);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var border = new Pen(Color.FromArgb(235, 0x2B, 0x6C, 0xF0), 1.8f * s))
+                    g.DrawPath(border, lensPath);
+            }
+            var infoSize = g.MeasureString(info, labelFont);
+            float iw = Math.Max(lens, (float)Math.Ceiling(infoSize.Width + 12f * s));
+            float ix = Math.Max(6f * s, Math.Min(lx, Width - iw - 6f * s));
+            RectangleF infoRect = new RectangleF(ix, ly + lens + 5f * s, iw, infoH);
+            using (var infoPath = Native.RoundRect(infoRect, 4f * s))
+            using (var bg = new SolidBrush(Color.FromArgb(225, 26, 30, 38)))
+                g.FillPath(bg, infoPath);
+            using (var sf = new StringFormat())
+            {
+                sf.Alignment = StringAlignment.Center;
+                sf.LineAlignment = StringAlignment.Center;
+                g.DrawString(info, labelFont, Brushes.White, infoRect, sf);
+            }
+            g.SmoothingMode = oldMode;
+            g.InterpolationMode = oldInterp;
+            g.PixelOffsetMode = oldOffset;
         }
 
         Pen MakePen(Color c, int w, bool dashed)
@@ -744,6 +785,8 @@ namespace SnapLite
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
+            cursorPos = e.Location;
+            cursorInside = true;
             if (e.Button != MouseButtons.Left) { if (!selecting) Close(); return; }
 
             var sp = ToScreenPt(e.Location);
@@ -776,6 +819,8 @@ namespace SnapLite
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
+            cursorPos = e.Location;
+            cursorInside = true;
             var sp = ToScreenPt(e.Location);
 
             if (selecting)
@@ -783,7 +828,8 @@ namespace SnapLite
                 if (!mouseDown)
                 {
                     var w = HitWindow(sp);
-                    if (w != winHit) { winHit = w; Invalidate(); }
+                    if (w != winHit) winHit = w;
+                    Invalidate();
                     return;
                 }
                 int x = Math.Min(p0.X, sp.X), y = Math.Min(p0.Y, sp.Y);
@@ -817,6 +863,26 @@ namespace SnapLite
                     Cursor = (idx >= 0) ? Cursors.Hand : Cursors.Cross;
                     Invalidate();
                 }
+            }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (selecting && cursorInside)
+            {
+                cursorInside = false;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            if (selecting)
+            {
+                cursorInside = true;
+                Invalidate();
             }
         }
 
@@ -855,6 +921,7 @@ namespace SnapLite
         {
             selecting = false;
             winHit = Rectangle.Empty;
+            cursorInside = false;
             hasSel = true;
             if (sel.Width < 2 || sel.Height < 2) return;
             working = new Bitmap(sel.Width, sel.Height, PixelFormat.Format32bppArgb);
@@ -1054,6 +1121,7 @@ namespace SnapLite
             });
             AddButton("save", "保存", 32, ToolMode.None, delegate { DoSave(); });
             AddButton("copy", "复制", 32, ToolMode.None, delegate { DoCopy(); });
+            AddButton("ocr", "识别并复制文字", 32, ToolMode.None, delegate { DoOcrCopy(); });
             AddButton("pin", "贴图", 32, ToolMode.None, delegate { DoPin(); });
             AddButton("cancel", "取消", 32, ToolMode.None, delegate { Close(); });
             foreach (var c in PaletteColors)
@@ -1221,6 +1289,18 @@ namespace SnapLite
                             g.DrawPath(pen, front);
                         }
                         break;
+                    case "ocr":
+                        {
+                            float inset = 3.4f * u, arm = 4.2f * u;
+                            float left = x + inset, top = y + inset, right = x + 18f * u - inset, bottom = y + 18f * u - inset;
+                            g.DrawLine(pen, left, top + arm, left, top); g.DrawLine(pen, left, top, left + arm, top);
+                            g.DrawLine(pen, right - arm, top, right, top); g.DrawLine(pen, right, top, right, top + arm);
+                            g.DrawLine(pen, right, bottom - arm, right, bottom); g.DrawLine(pen, right, bottom, right - arm, bottom);
+                            g.DrawLine(pen, left + arm, bottom, left, bottom); g.DrawLine(pen, left, bottom, left, bottom - arm);
+                            g.DrawLine(pen, x + 6f * u, y + 8.2f * u, x + 12f * u, y + 8.2f * u);
+                            g.DrawLine(pen, x + 6.8f * u, y + 11.3f * u, x + 11.2f * u, y + 11.3f * u);
+                        }
+                        break;
                     case "pin":
                         g.DrawEllipse(pen, x + 4.4f * u, y + 2.3f * u, 9.2f * u, 9.2f * u);
                         g.DrawLine(pen, x + 5.8f * u, y + 10.1f * u, x + 9f * u, y + 14.7f * u);
@@ -1263,6 +1343,35 @@ namespace SnapLite
             }
         }
 
+        void DrawBarTooltip(Graphics g)
+        {
+            if (paletteOpen || hoverIndex < 0 || hoverIndex >= barItems.Count) return;
+            string label = barItems[hoverIndex].Tip;
+            if (string.IsNullOrEmpty(label)) return;
+            var sz = g.MeasureString(label, uiFont);
+            float padX = 7f * s, padY = 2.5f * s;
+            float tw = (float)Math.Ceiling(sz.Width + padX * 2f);
+            float th = (float)Math.Ceiling(uiFont.GetHeight(g) + padY * 2f);
+            Rectangle btn = barItems[hoverIndex].Bounds;
+            float tx = btn.X + (btn.Width - tw) / 2f;
+            float ty = barRect.Top - th - 5f * s;
+            if (ty < 4f * s) ty = barRect.Bottom + 5f * s;
+            tx = Math.Max(4f * s, Math.Min(Width - tw - 4f * s, tx));
+            RectangleF tr = new RectangleF(tx, ty, tw, th);
+            var oldMode = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var tp = Native.RoundRect(tr, 4f * s))
+            using (var bg = new SolidBrush(Color.FromArgb(232, 32, 36, 44)))
+                g.FillPath(bg, tp);
+            using (var sf = new StringFormat())
+            {
+                sf.Alignment = StringAlignment.Center;
+                sf.LineAlignment = StringAlignment.Center;
+                g.DrawString(label, uiFont, Brushes.White, tr, sf);
+            }
+            g.SmoothingMode = oldMode;
+        }
+
         void DrawBar(Graphics g)
         {
             if (barRect.Width <= 0 || barRect.Height <= 0) return;
@@ -1285,9 +1394,11 @@ namespace SnapLite
                 }
                 Color ink = active ? Color.FromArgb(0x2B, 0x6C, 0xF0) : (hover ? Color.FromArgb(38, 42, 50) : Color.FromArgb(82, 88, 98));
                 if (it.Icon == "undo" && history.Count == 0) ink = Color.FromArgb(175, 180, 188);
+                if (it.Icon == "ocr" && ocrBusy) ink = Color.FromArgb(165, 175, 190);
                 DrawBarIcon(g, it, ink);
             }
             DrawPalette(g);
+            DrawBarTooltip(g);
             g.SmoothingMode = oldMode;
         }
 
@@ -1411,13 +1522,52 @@ namespace SnapLite
             Close();
         }
 
-        void DoOcr()
+        // 截图编辑时直接识别并复制全部文字；需要点选/拖选部分文字时用「贴图」，贴图会自动进入可选字状态。
+        void DoOcrCopy()
         {
+            if (ocrBusy) return;
             var img = Snapshot();
             if (img == null) return;
-            var f = new OcrForm(img);
-            f.Show();
-            Close();
+            ocrBusy = true;
+            Cursor = Cursors.AppStarting;
+            Invalidate();
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                int ms = 0;
+                string err = null;
+                List<OcrItem> list = null;
+                try { list = LocalOcr.RecognizeItems(img, out ms, out err); }
+                catch (Exception ex) { err = ex.Message; }
+                try { img.Dispose(); } catch { }
+                try
+                {
+                    BeginInvoke((Action)delegate
+                    {
+                        ocrBusy = false;
+                        Cursor = Cursors.Cross;
+                        if (list == null)
+                        {
+                            PushToast("文字识别失败：" + (err ?? "未知错误"));
+                        }
+                        else if (list.Count == 0)
+                        {
+                            PushToast("截图里没有识别到文字");
+                        }
+                        else
+                        {
+                            string recognized = OcrTextLayout.JoinLines(list);
+                            try
+                            {
+                                Clipboard.SetText(recognized);
+                                PushToast("已复制识别文字 " + recognized.Length + " 字 · " + ms + " ms");
+                            }
+                            catch (Exception ex) { PushToast("复制失败：" + ex.Message); }
+                        }
+                        Invalidate();
+                    });
+                }
+                catch { }
+            });
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -1618,38 +1768,6 @@ namespace SnapLite
             sel.Click += delegate { textSel = !textSel; sel.Checked = textSel; hasSel = false; menuOn = false; Cursor = Cursors.SizeAll; ShowTip(textSel ? "可选中文字" : "已关闭文字选择"); Invalidate(); };
             m.Items.Add(sel);
 
-            var save = new ToolStripMenuItem("保存为 PNG");
-            save.Click += delegate
-            {
-                try
-                {
-                    string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "轻截");
-                    Directory.CreateDirectory(dir);
-                    string f2 = Path.Combine(dir, "Pin_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".png");
-                    img.Save(f2, ImageFormat.Png);
-                    if (App.Tray != null) App.Tray.ShowBalloonTip(1500, "轻截", "已保存：" + Path.GetFileName(f2), ToolTipIcon.None);
-                }
-                catch (Exception ex) { MessageBox.Show("保存失败：" + ex.Message, "轻截"); }
-            };
-            m.Items.Add(save);
-
-            m.Items.Add(new ToolStripSeparator());
-
-            var reset = new ToolStripMenuItem("还原大小");
-            reset.Click += delegate { SetZoom(1f); };
-            m.Items.Add(reset);
-
-            var op = new ToolStripMenuItem("不透明度");
-            int[] vals = new int[] { 100, 85, 70, 50 };
-            foreach (var v in vals)
-            {
-                int vv = v;
-                var item = new ToolStripMenuItem(vv + "%");
-                item.Click += delegate { Opacity = vv / 100.0; };
-                op.DropDownItems.Add(item);
-            }
-            m.Items.Add(op);
-
             m.Items.Add(new ToolStripSeparator());
 
             var close = new ToolStripMenuItem("关闭贴图");
@@ -1678,46 +1796,29 @@ namespace SnapLite
         void BuildTextModel()
         {
             lines = new List<List<Cell>>();
-            if (ocrItems == null || ocrItems.Count == 0) return;
-
-            var sorted = new List<OcrItem>(ocrItems);
-            sorted.Sort(delegate (OcrItem a, OcrItem b)
-            {
-                float ay = a.Bounds.Y + a.Bounds.Height / 2f;
-                float by = b.Bounds.Y + b.Bounds.Height / 2f;
-                float tol = Math.Max(a.Bounds.Height, b.Bounds.Height) * 0.6f;
-                if (Math.Abs(ay - by) > tol) return ay.CompareTo(by);
-                return a.Bounds.X.CompareTo(b.Bounds.X);
-            });
-
+            var rows = OcrTextLayout.GroupRows(ocrItems);
             int flat = 0;
-            List<Cell> cur = null;
-            float lastY = float.MinValue;
-            foreach (var it in sorted)
+            foreach (var row in rows)
             {
-                string t = it.Text == null ? "" : it.Text.Trim();
-                if (t.Length == 0) continue;
-                RectangleF b = it.Bounds;
-                if (b.Width <= 0.5f || b.Height <= 0.5f) continue;
-                float cy = b.Y + b.Height / 2f;
-                if (cur == null || Math.Abs(cy - lastY) > b.Height * 0.6f)
+                var cur = new List<Cell>();
+                lines.Add(cur);
+                foreach (var it in row)
                 {
-                    cur = new List<Cell>();
-                    lines.Add(cur);
-                    lastY = cy;
-                }
-                float cw = b.Width / t.Length;
-                for (int i = 0; i < t.Length; i++)
-                {
-                    Cell c = new Cell();
-                    c.Line = lines.Count - 1;
-                    c.Flat = flat++;
-                    float cx = b.X + cw * i;
-                    float cwid = (i == t.Length - 1) ? (b.Right - cx) : cw;
-                    c.Rect = new RectangleF(cx, b.Y, cwid, b.Height);
-                    c.Ch = t.Substring(i, 1);
-                    c.WordStart = (i == 0);
-                    cur.Add(c);
+                    string t = it.Text.Trim();
+                    RectangleF b = it.Bounds;
+                    float cw = b.Width / t.Length;
+                    for (int i = 0; i < t.Length; i++)
+                    {
+                        Cell c = new Cell();
+                        c.Line = lines.Count - 1;
+                        c.Flat = flat++;
+                        float cx = b.X + cw * i;
+                        float cwid = (i == t.Length - 1) ? (b.Right - cx) : cw;
+                        c.Rect = new RectangleF(cx, b.Y, cwid, b.Height);
+                        c.Ch = t.Substring(i, 1);
+                        c.WordStart = (i == 0);
+                        cur.Add(c);
+                    }
                 }
             }
         }
@@ -1782,6 +1883,7 @@ namespace SnapLite
                     {
                         if (c.Line != prev.Line) sb.Append("\r\n");
                         else if (c.WordStart && WordChar(prev.Ch[0]) && WordChar(c.Ch[0])) sb.Append(' ');
+                        else if (c.WordStart && OcrTextLayout.MixedBoundary(prev.Ch[0], c.Ch[0])) sb.Append(' ');
                     }
                     sb.Append(c.Ch);
                     prev = c;
@@ -1792,19 +1894,7 @@ namespace SnapLite
         string AllText()
         {
             if (lines == null) return "";
-            var sb = new StringBuilder();
-            for (int li = 0; li < lines.Count; li++)
-            {
-                if (li > 0) sb.Append("\r\n");
-                Cell prev = null;
-                foreach (var c in lines[li])
-                {
-                    if (prev != null && c.WordStart && WordChar(prev.Ch[0]) && WordChar(c.Ch[0])) sb.Append(' ');
-                    sb.Append(c.Ch);
-                    prev = c;
-                }
-            }
-            return sb.ToString();
+            return OcrTextLayout.JoinLines(ocrItems);
         }
 
         void StartOcr()
@@ -1963,10 +2053,13 @@ namespace SnapLite
                     var sz = g.MeasureString(tip, f);
                     float pad = 5f * s;
                     var rc = new RectangleF(6f * s, 6f * s, sz.Width + pad * 2f, sz.Height + pad);
-                    using (var br = new SolidBrush(Color.FromArgb(215, 18, 18, 18)))
-                        g.FillRectangle(br, rc);
-                    using (var br = new SolidBrush(Color.White))
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    using (var tb = Native.RoundRect(rc, 4f * s))
+                    using (var br = new SolidBrush(Color.FromArgb(240, 250, 250, 252)))
+                        g.FillPath(br, tb);
+                    using (var br = new SolidBrush(Color.FromArgb(70, 76, 88)))
                         g.DrawString(tip, f, br, rc.X + pad, rc.Y + pad / 2f);
+                    g.SmoothingMode = SmoothingMode.None;
                 }
             }
         }
@@ -2158,99 +2251,4 @@ namespace SnapLite
 
     #endregion
 
-    #region 识别结果窗口
-
-    class OcrForm : Form
-    {
-        readonly TextBox box;
-        readonly Label info;
-
-        public OcrForm(Bitmap src)
-        {
-            float s = Program.Scale;
-            Text = "识别文字";
-            StartPosition = FormStartPosition.CenterScreen;
-            TopMost = true;
-            ShowInTaskbar = true;
-            AutoScaleMode = AutoScaleMode.None;
-            Font = new Font("Microsoft YaHei UI", 9.5f);
-            ClientSize = new Size((int)(Math.Min(760, Screen.PrimaryScreen.WorkingArea.Width * 0.6)), (int)(420 * s));
-            MinimumSize = new Size((int)(360 * s), (int)(220 * s));
-
-            box = new TextBox();
-            box.Multiline = true;
-            box.ScrollBars = ScrollBars.Both;
-            box.WordWrap = false;
-            box.Font = new Font("Microsoft YaHei UI", 10.5f * Math.Min(s, 1.5f));
-            box.Dock = DockStyle.Fill;
-            box.Text = "正在识别…";
-
-            var bottom = new Panel();
-            bottom.Dock = DockStyle.Bottom;
-            bottom.Height = (int)(44 * s);
-
-            info = new Label();
-            info.Text = "识别中…";
-            info.AutoSize = true;
-            info.Location = new Point((int)(12 * s), (int)(14 * s));
-            bottom.Controls.Add(info);
-
-            var btnCopy = new Button();
-            btnCopy.Text = "复制全部";
-            btnCopy.Size = new Size((int)(90 * s), (int)(28 * s));
-            btnCopy.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-            btnCopy.Location = new Point(bottom.Width - (int)(200 * s), (int)(8 * s));
-            btnCopy.Click += delegate
-            {
-                try { if (box.Text.Length > 0) Clipboard.SetText(box.Text); info.Text = "已复制到剪贴板"; }
-                catch { }
-            };
-
-            var btnClose = new Button();
-            btnClose.Text = "关闭";
-            btnClose.Size = new Size((int)(80 * s), (int)(28 * s));
-            btnClose.Click += delegate { Close(); };
-
-            bottom.Controls.Add(btnCopy);
-            bottom.Controls.Add(btnClose);
-            bottom.Resize += delegate
-            {
-                btnCopy.Location = new Point(bottom.Width - (int)(190 * s), (int)(8 * s));
-                btnClose.Location = new Point(bottom.Width - (int)(92 * s), (int)(8 * s));
-            };
-
-            Controls.Add(box);
-            Controls.Add(bottom);
-
-            var work = (Bitmap)src.Clone();
-            src.Dispose();
-
-            ThreadPool.QueueUserWorkItem(delegate (object st)
-            {
-                string text = "";
-                int ms = 0, lines = 0;
-                try
-                {
-                    text = OcrWrap.Recognize(work, out ms, out lines);
-                    if (text.Length == 0) text = "（未识别到文字）";
-                }
-                catch (Exception ex)
-                {
-                    text = "识别失败：" + ex.Message;
-                }
-                try { work.Dispose(); } catch { }
-                try
-                {
-                    BeginInvoke((Action)delegate
-                    {
-                        box.Text = text;
-                        info.Text = string.Format("用时 {0} ms，{1} 行，{2} 字符", ms, lines, text.Length);
-                    });
-                }
-                catch { }
-            });
-        }
-    }
-
-    #endregion
 }
