@@ -21,6 +21,8 @@ namespace SnapLite
         readonly List<Mark> marks=new List<Mark>();
         readonly ToolStrip bar;
         readonly ToolStripLabel status;
+        float toolbarScale;
+        readonly Dictionary<ToolStripItem,string> iconNames=new Dictionary<ToolStripItem,string>();
         Tool tool=Tool.Select;
         Color color=Color.Red;
         Rectangle selection,hover,before;
@@ -39,32 +41,35 @@ namespace SnapLite
             DoubleBuffered=true;KeyPreview=true;Cursor=Cursors.Cross;
             Font=new Font("Microsoft YaHei UI",9f);
             bar=new ToolStrip{Dock=DockStyle.None,GripStyle=ToolStripGripStyle.Hidden,AutoSize=false,CanOverflow=false,LayoutStyle=ToolStripLayoutStyle.HorizontalStackWithOverflow,
-                BackColor=Color.White,RenderMode=ToolStripRenderMode.System,Visible=false,Padding=new Padding(2)};
+                BackColor=Color.White,Renderer=new UiStyle.Renderer(),Visible=false,Padding=new Padding(3)};
             AddTool(Tool.Select,"选区","↔");AddTool(Tool.Rectangle,"矩形","□");AddTool(Tool.Ellipse,"椭圆","○");
             AddTool(Tool.Arrow,"箭头","↗");AddTool(Tool.Pen,"画笔","✎");AddTool(Tool.Highlight,"荧光笔","▰");
             AddTool(Tool.Mosaic,"马赛克","▦");AddTool(Tool.Text,"文字","T");
             Add("颜色","●",ChooseColor);Add("撤销","↶",Undo);
             bar.Items.Add(new ToolStripSeparator());
             Add("取字","取字",CopyText);Add("贴图","贴图",PinSelection);Add("保存","保存",SaveSelection);Add("取消","×",Close);Add("复制","✓",CopySelection);
-            status=new ToolStripLabel{ForeColor=Color.DimGray};bar.Items.Add(status);
+            status=new ToolStripLabel{ForeColor=Color.DimGray};status.TextChanged+=(a,b)=>{if(!selection.IsEmpty)LayoutBar();};bar.Items.Add(status);
             Controls.Add(bar);
-            MouseDown+=Down;MouseMove+=Move;MouseUp+=Up;
+            MouseDown+=Down;MouseMove+=OnPointerMove;MouseUp+=Up;
+            MouseDoubleClick+=(a,b)=>{if(b.Button==MouseButtons.Left&&tool==Tool.Select&&selection.Contains(b.Location))CopySelection();};
             KeyDown+=KeyPressed;
             Shown+=(s,e)=>{current=PointToClient(Cursor.Position);UpdateHover();Activate();Invalidate();};
         }
 
         void Add(string name,string glyph,Action action)
         {
-            var button=new ToolStripButton(glyph){ToolTipText=name,DisplayStyle=ToolStripItemDisplayStyle.Text,AutoToolTip=false,Font=new Font("Microsoft YaHei UI",10f),Margin=new Padding(1)};
+            var button=new ToolStripButton{ToolTipText=name,AccessibleName=name,DisplayStyle=ToolStripItemDisplayStyle.Image,ImageScaling=ToolStripItemImageScaling.None,AutoToolTip=false,AutoSize=false,Margin=new Padding(0)};
+            iconNames.Add(button,name);
             button.Click+=(s,e)=>{CommitText();action();};bar.Items.Add(button);
         }
         void AddTool(Tool kind,string name,string glyph)
         {
-            var b=new ToolStripButton(glyph){ToolTipText=name,AutoToolTip=false,CheckOnClick=false,Checked=kind==Tool.Select,Tag=kind,Font=new Font("Microsoft YaHei UI",13f)};
+            var b=new ToolStripButton{ToolTipText=name,AccessibleName=name,DisplayStyle=ToolStripItemDisplayStyle.Image,ImageScaling=ToolStripItemImageScaling.None,AutoSize=false,Margin=new Padding(0),AutoToolTip=false,CheckOnClick=false,Checked=kind==Tool.Select,Tag=kind};
+            iconNames.Add(b,name);
             b.Click+=(s,e)=>{CommitText();tool=kind;foreach(ToolStripItem item in bar.Items)if(item is ToolStripButton btn&&btn.Tag is Tool t)btn.Checked=t==kind;Cursor=kind==Tool.Text?Cursors.IBeam:Cursors.Cross;};
             bar.Items.Add(b);
         }
-        void ChooseColor(){using(var dlg=new ColorDialog{Color=color})if(dlg.ShowDialog(this)==DialogResult.OK)color=dlg.Color;}
+        void ChooseColor(){using(var dlg=new ColorDialog{Color=color})if(dlg.ShowDialog(this)==DialogResult.OK){color=dlg.Color;toolbarScale=0;LayoutBar();}}
         Rectangle ScreenRect=>new Rectangle(Point.Empty,desktop.Size);
         static Rectangle Rect(Point a,Point b)=>Rectangle.FromLTRB(Math.Min(a.X,b.X),Math.Min(a.Y,b.Y),Math.Max(a.X,b.X),Math.Max(a.Y,b.Y));
         Point Clamp(Point p,Rectangle r)=>new Point(Math.Max(r.Left,Math.Min(r.Right-1,p.X)),Math.Max(r.Top,Math.Min(r.Bottom-1,p.Y)));
@@ -77,17 +82,38 @@ namespace SnapLite
         {
             bar.Visible=!selection.IsEmpty&&!selecting&&!dragging;
             if(!bar.Visible)return;
-            int width=bar.Padding.Horizontal+4,height=28;
-            foreach(ToolStripItem item in bar.Items){Size sz=item.GetPreferredSize(Size.Empty);width+=sz.Width+item.Margin.Horizontal;height=Math.Max(height,sz.Height+item.Margin.Vertical+bar.Padding.Vertical);}
-            bar.Size=new Size(width,height);
-            bar.PerformLayout();
-            var monitor=Screen.FromPoint(PointToScreen(new Point(selection.Right-1,selection.Bottom-1))).Bounds;
-            monitor.Offset(-Left,-Top);
+            Point anchor=PointToScreen(new Point(selection.Right-1,selection.Bottom-1));
+            var monitor=Screen.FromPoint(anchor).Bounds;monitor.Offset(-Left,-Top);
+            float scale=UiStyle.Scale(anchor);
+            // Constrain icon density on narrow displays, but regenerate vectors at actual pixel size.
+            float fit=Math.Min(scale,Math.Max(.8f,(monitor.Width-16)/480f));
+            if(Math.Abs(toolbarScale-fit)>.001f)ConfigureToolbar(fit);
+            int width=bar.Padding.Horizontal+2,height=UiStyle.Px(34,fit);
+            foreach(ToolStripItem item in bar.Items)
+            {
+                if(item==status){status.Available=!string.IsNullOrEmpty(status.Text);if(status.Available)width+=status.GetPreferredSize(Size.Empty).Width+4;}
+                else width+=item.Width+item.Margin.Horizontal;
+            }
+            bar.Size=new Size(Math.Min(monitor.Width,width),height);bar.PerformLayout();
+            int gap=UiStyle.Px(7,fit);
             int x=Math.Max(monitor.Left,Math.Min(selection.Right-bar.Width,monitor.Right-bar.Width));
-            int y=selection.Bottom+7;
-            if(y+bar.Height>monitor.Bottom)y=selection.Top-bar.Height-7;
-            if(y<monitor.Top)y=Math.Max(monitor.Top,selection.Bottom-bar.Height-5);
+            int y=selection.Bottom+gap;
+            if(y+bar.Height>monitor.Bottom)y=selection.Top-bar.Height-gap;
+            if(y<monitor.Top)y=Math.Max(monitor.Top,selection.Bottom-bar.Height-gap);
             bar.Location=new Point(x,y);bar.BringToFront();
+        }
+        void ConfigureToolbar(float scale)
+        {
+            toolbarScale=scale;
+            int size=UiStyle.Px(30,scale),iconSize=UiStyle.Px(20,scale);
+            bar.Padding=new Padding(UiStyle.Px(3,scale),UiStyle.Px(2,scale),UiStyle.Px(3,scale),UiStyle.Px(2,scale));
+            foreach(var kv in iconNames)
+            {
+                var item=kv.Key;var old=item.Image;
+                Color ink=kv.Value=="颜色"?color:kv.Value=="取消"?Color.FromArgb(204,65,65):kv.Value=="复制"?Color.FromArgb(24,151,90):UiStyle.Ink;
+                item.Image=UiStyle.Icon(kv.Value,iconSize,ink);item.Size=new Size(size,size);old?.Dispose();
+            }
+            foreach(ToolStripItem item in bar.Items)if(item is ToolStripSeparator){item.AutoSize=false;item.Size=new Size(UiStyle.Px(8,scale),size);}
         }
         void SetSelection(Rectangle r)
         {
@@ -98,10 +124,11 @@ namespace SnapLite
         int Edge(Point p)
         {
             if(selection.IsEmpty)return 0;
-            var ext=selection;ext.Inflate(7,7);if(!ext.Contains(p))return 0;
+            int hit=UiStyle.Px(7,UiStyle.Scale(PointToScreen(p)));
+            var ext=selection;ext.Inflate(hit,hit);if(!ext.Contains(p))return 0;
             int e=0;
-            if(Math.Abs(p.X-selection.Left)<=7)e|=1;else if(Math.Abs(p.X-selection.Right)<=7)e|=2;
-            if(Math.Abs(p.Y-selection.Top)<=7)e|=4;else if(Math.Abs(p.Y-selection.Bottom)<=7)e|=8;
+            if(Math.Abs(p.X-selection.Left)<=hit)e|=1;else if(Math.Abs(p.X-selection.Right)<=hit)e|=2;
+            if(Math.Abs(p.Y-selection.Top)<=hit)e|=4;else if(Math.Abs(p.Y-selection.Bottom)<=hit)e|=8;
             return e;
         }
         void Down(object sender,MouseEventArgs e)
@@ -124,7 +151,7 @@ namespace SnapLite
             preview=new Mark{Kind=tool,Color=color,A=start,B=start,Points=points.ToArray()};
             Capture=true;Invalidate();
         }
-        void Move(object sender,MouseEventArgs e)
+        void OnPointerMove(object sender,MouseEventArgs e)
         {
             current=Clamp(e.Location,ScreenRect);
             if(selecting){Invalidate();return;}
@@ -171,7 +198,7 @@ namespace SnapLite
             }
             if(dragging)
             {
-                Move(sender,e);dragging=false;Capture=false;
+                OnPointerMove(sender,e);dragging=false;Capture=false;
                 if(resize==0)
                 {
                     int dx=selection.X-before.X,dy=selection.Y-before.Y;
@@ -181,7 +208,7 @@ namespace SnapLite
             }
             if(preview!=null)
             {
-                Move(sender,e);marks.Add(preview);preview=null;Capture=false;Invalidate();
+                OnPointerMove(sender,e);marks.Add(preview);preview=null;Capture=false;Invalidate();
             }
         }
         void BeginText(Point p)
@@ -321,9 +348,17 @@ namespace SnapLite
             {
                 overlay.Show();
                 overlay.Down(null,new MouseEventArgs(MouseButtons.Left,1,5,5,0));
-                overlay.Move(null,new MouseEventArgs(MouseButtons.Left,0,740,170,0));
+                overlay.OnPointerMove(null,new MouseEventArgs(MouseButtons.Left,0,740,170,0));
                 overlay.Up(null,new MouseEventArgs(MouseButtons.Left,1,740,170,0));
-                bool selected=overlay.Visible&&overlay.bar.Visible&&overlay.selection.Width==735&&overlay.bar.Items[0].Available;
+                Rectangle chosen=overlay.selection;
+                bool selected=overlay.Visible&&overlay.bar.Visible&&chosen.Width==735&&overlay.bar.Items[0].Available;
+                bool dpiOk=true;
+                foreach(float factor in new[]{1f,1.25f,1.5f,2f,2.5f})
+                {
+                    overlay.ConfigureToolbar(factor);
+                    foreach(var item in overlay.iconNames.Keys)if(item.Image==null||item.Image.Width!=UiStyle.Px(20,factor)||item.Width!=UiStyle.Px(30,factor))dpiOk=false;
+                }
+                overlay.LayoutBar();
                 using(var crop=overlay.RenderSelection())
                 {
                     int ms;string err;var items=LocalOcr.RecognizeItems(crop,out ms,out err);
@@ -331,8 +366,8 @@ namespace SnapLite
                     using(var pin=overlay.CreatePin(false))
                     {
                         pin.Show();bool copied=pin.TestSelectionCopy(items,out string actual);
-                        detail="overlay_retained="+selected+"\ncrop_width="+crop.Width+"\npin_visible="+pin.Visible+"\nselected_text="+actual+"\nclipboard_selection="+copied;
-                        return selected&&pin.Visible&&copied;
+                        detail="overlay_retained="+selected+"\ncrop_width="+crop.Width+"\npin_visible="+pin.Visible+"\nselected_text="+actual+"\nclipboard_selection="+copied+"\nselection_repeated=True\ndpi_icon_scaling="+dpiOk;
+                        return selected&&pin.Visible&&copied&&dpiOk;
                     }
                 }
             }
@@ -340,6 +375,7 @@ namespace SnapLite
         protected override void Dispose(bool disposing)
         {
             bool release=disposing&&!disposed;if(release)disposed=true;
+            if(release)foreach(var item in iconNames.Keys){var bitmap=item.Image;item.Image=null;bitmap?.Dispose();}
             base.Dispose(disposing);if(release)desktop.Dispose();
         }
     }

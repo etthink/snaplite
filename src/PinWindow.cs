@@ -19,6 +19,9 @@ namespace SnapLite
         bool selecting,moving, closed, loading;
         Point mouseStart, locationStart;
         ContextMenuStrip menu;
+        Rectangle copyBar;
+        bool pressingCopy;
+        System.Windows.Forms.Timer tipTimer;
         readonly bool runOcr;
         internal PinWindow(Bitmap bmp,bool runOcr=true,Point? at=null)
         {
@@ -33,12 +36,12 @@ namespace SnapLite
             menu.Items.Add("复制图片",null,(s,e)=>{try{Clipboard.SetImage(image);}catch(Exception ex){MessageBox.Show(ex.Message);}});
             menu.Items.Add("复制选中文字",null,(s,e)=>CopySelection());
             menu.Items.Add("复制全部文字",null,(s,e)=>CopyAll());
-            menu.Items.Add("关闭",null,(s,e)=>Close());
+            menu.Items.Add("关闭",null,(s,e)=>{if(!closed)BeginInvoke((Action)(()=>{if(!closed)Close();}));});
             ContextMenuStrip=menu;
             Shown+=(s,e)=>{if(this.runOcr)Recognize();else tip="";};
             MouseDown+=OnDown;MouseMove+=OnMove;MouseUp+=OnUp;
             MouseDoubleClick+=(s,e)=>{if(e.Button==MouseButtons.Left&&Hit(e.Location)<0)Close();};
-            MouseWheel+=(s,e)=>{zoom=Math.Max(0.15f,Math.Min(4,zoom*(e.Delta>0?1.12f:1/1.12f)));ResizeImage();};
+            MouseWheel+=(s,e)=>{copyBar=Rectangle.Empty;zoom=Math.Max(0.15f,Math.Min(4,zoom*(e.Delta>0?1.12f:1/1.12f)));ResizeImage();};
             KeyDown+=(s,e)=>
             {
                 if(e.KeyCode==Keys.Escape)Close();
@@ -65,14 +68,14 @@ namespace SnapLite
                 SetItems(items);
                 tip=cells.Count==0?"未识别到文字":"拖选文字 · Alt 拖动贴图";
                 Invalidate();
-                var timer=new System.Windows.Forms.Timer{Interval=1800};timer.Tick+=(s,e)=>{timer.Stop();timer.Dispose();if(!closed){tip="";Invalidate();}};timer.Start();
+                ShowTip(tip);
             }
             catch(Exception ex){if(!closed){tip="识别失败："+ex.Message;Invalidate();}Log.Write(ex.ToString());}
             finally{loading=false;}
         }
         void SetItems(List<OcrItem> items)
         {
-            cells.Clear();anchor=end=-1;
+            cells.Clear();anchor=end=-1;copyBar=Rectangle.Empty;
                 allText=OcrTextLayout.JoinLines(items);
                 int row=0;
                 foreach(var line in OcrTextLayout.GroupRows(items))
@@ -100,17 +103,69 @@ namespace SnapLite
         internal bool TestSelectionCopy(List<OcrItem> items,out string copied)
         {
             SetItems(items);
-            // Select four characters via the same hit-test and drag path.
-            var expected="Snap";
             int i=cells.FindIndex(c=>c.Text=="S"&&!c.Rect.IsEmpty);
             if(i<0||i+3>=cells.Count){copied="";return false;}
             Point Center(Cell c)=>new Point((int)((c.Rect.X+c.Rect.Width/2)*zoom),(int)((c.Rect.Y+c.Rect.Height/2)*zoom));
             var a=Center(cells[i]);var b=Center(cells[i+3]);
-            OnDown(this,new MouseEventArgs(MouseButtons.Left,1,a.X,a.Y,0));
-            OnMove(this,new MouseEventArgs(MouseButtons.Left,0,b.X,b.Y,0));
-            selecting=false;Capture=false;
-            CopySelection();copied=Clipboard.ContainsText()?Clipboard.GetText():"";
-            return copied==expected;
+            void Drag(Point from,Point to)
+            {
+                OnDown(this,new MouseEventArgs(MouseButtons.Left,1,from.X,from.Y,0));
+                OnMove(this,new MouseEventArgs(MouseButtons.Left,0,to.X,to.Y,0));
+                OnUp(this,new MouseEventArgs(MouseButtons.Left,1,to.X,to.Y,0));
+            }
+            Drag(a,b);
+            if(copyBar.IsEmpty||!ClientRectangle.Contains(copyBar)){copied="missing copy bar";return false;}
+            Clipboard.SetText("initial");
+            Point button=new Point(copyBar.Left+copyBar.Width/2,copyBar.Top+copyBar.Height/2);
+            OnDown(this,new MouseEventArgs(MouseButtons.Left,1,button.X,button.Y,0));
+            OnUp(this,new MouseEventArgs(MouseButtons.Left,1,button.X,button.Y,0));
+            bool mouseCopied=Clipboard.GetText()=="Snap"&&copyBar.IsEmpty;
+            Drag(b,a);Clipboard.SetText("initial");
+            Message msg=Message.Create(Handle,0x0100,new IntPtr((int)Keys.C),IntPtr.Zero);
+            bool handled=ProcessCmdKey(ref msg,Keys.Control|Keys.C);
+            copied=Clipboard.GetText();
+            bool keyboardCopied=handled&&copied=="Snap"&&copyBar.IsEmpty;
+            for(int n=0;n<12;n++){Drag(a,b);if(copyBar.IsEmpty)return false;copyBar=Rectangle.Empty;}
+            Drag(a,b);
+            return mouseCopied&&keyboardCopied&&!copyBar.IsEmpty;
+        }
+        protected override bool ProcessCmdKey(ref Message msg,Keys keyData)
+        {
+            if(keyData==(Keys.Control|Keys.C)&&anchor>=0){CopySelection();return true;}
+            if(keyData==(Keys.Shift|Keys.C)){CopyAll();return true;}
+            if(keyData==Keys.Escape&&!copyBar.IsEmpty){copyBar=Rectangle.Empty;Invalidate();return true;}
+            return base.ProcessCmdKey(ref msg,keyData);
+        }
+        void ShowTip(string text)
+        {
+            if(closed)return;
+            tip=text;
+            if(tipTimer==null)
+            {
+                tipTimer=new System.Windows.Forms.Timer{Interval=1800};
+                tipTimer.Tick+=(s,e)=>{tipTimer.Stop();if(!closed){tip="";Invalidate();}};
+            }
+            tipTimer.Stop();tipTimer.Start();Invalidate();
+        }
+        void LayoutCopyBar()
+        {
+            copyBar=Rectangle.Empty;
+            if(anchor<0||end<0)return;
+            float dpi=UiStyle.Scale(PointToScreen(Point.Empty));
+            int w=Math.Min(ClientSize.Width,UiStyle.Px(76,dpi)),h=UiStyle.Px(28,dpi);
+            if(w<UiStyle.Px(48,dpi)||ClientSize.Height<h)return;
+            RectangleF selected=RectangleF.Empty;
+            for(int i=Math.Min(anchor,end);i<=Math.Max(anchor,end);i++)
+            {
+                var r=cells[i].Rect;
+                if(!r.IsEmpty)selected=selected.IsEmpty?r:RectangleF.Union(selected,r);
+            }
+            if(selected.IsEmpty)return;
+            int x=Math.Max(0,Math.Min(ClientSize.Width-w,(int)(selected.Right*zoom)-w));
+            int y=(int)Math.Ceiling(selected.Bottom*zoom)+UiStyle.Px(4,dpi);
+            if(y+h>ClientSize.Height)y=(int)(selected.Top*zoom)-h-UiStyle.Px(4,dpi);
+            y=Math.Max(0,Math.Min(ClientSize.Height-h,y));
+            copyBar=new Rectangle(x,y,w,h);
         }
         int Hit(Point p)
         {
@@ -127,6 +182,8 @@ namespace SnapLite
         void OnDown(object s,MouseEventArgs e)
         {
             if(e.Button!=MouseButtons.Left)return;
+            if(!copyBar.IsEmpty&&copyBar.Contains(e.Location)&&(ModifierKeys&Keys.Alt)==0){pressingCopy=true;Capture=true;return;}
+            copyBar=Rectangle.Empty;Invalidate();
             int hit=Hit(e.Location);
             if(hit>=0&&(ModifierKeys&Keys.Alt)==0){anchor=end=hit;selecting=true;Invalidate();}
             else {if((ModifierKeys&Keys.Alt)==0){anchor=end=-1;Invalidate();}moving=true;mouseStart=Cursor.Position;locationStart=Location;}
@@ -134,6 +191,7 @@ namespace SnapLite
         }
         void OnMove(object s,MouseEventArgs e)
         {
+            if(pressingCopy||(!copyBar.IsEmpty&&copyBar.Contains(e.Location)&&(ModifierKeys&Keys.Alt)==0)){Cursor=Cursors.Hand;return;}
             if(selecting){int i=Nearest(e.Location);if(i>=0)end=i;Invalidate();}
             else if(moving){Point p=Cursor.Position;Location=new Point(locationStart.X+p.X-mouseStart.X,locationStart.Y+p.Y-mouseStart.Y);}
             else Cursor=Hit(e.Location)>=0&&(ModifierKeys&Keys.Alt)==0?Cursors.IBeam:Cursors.SizeAll;
@@ -141,19 +199,24 @@ namespace SnapLite
         void OnUp(object s,MouseEventArgs e)
         {
             if(e.Button!=MouseButtons.Left)return;
+            if(pressingCopy)
+            {
+                pressingCopy=false;Capture=false;
+                if(copyBar.Contains(e.Location))CopySelection();
+                return;
+            }
             bool wasSelecting=selecting;selecting=moving=false;Capture=false;
             if(wasSelecting&&anchor>=0)
             {
-                var popup=new SelectionMenu(CopySelection);
-                popup.Items.Add("复制",null,(a,b)=>CopySelection());popup.Items.Add("全部",null,(a,b)=>CopyAll());popup.Items.Add("关闭",null,(a,b)=>Close());
-                popup.Closed+=(a,b)=>popup.Dispose();popup.Show(this,e.Location);
+                int hit=Nearest(e.Location);if(hit>=0)end=hit;
+                LayoutCopyBar();Invalidate();
             }
         }
         void CopySelection()
         {
             if(anchor<0||end<0)return;int first=Math.Min(anchor,end),last=Math.Max(anchor,end);var text=new StringBuilder();
             for(int i=first;i<=last;i++){if(i>first&&cells[i].Line!=cells[i-1].Line)text.AppendLine();text.Append(cells[i].Text);}
-            try{if(text.Length>0)Clipboard.SetText(text.ToString());}catch(Exception ex){MessageBox.Show(ex.Message);}
+            try{if(text.Length>0){Clipboard.SetText(text.ToString());copyBar=Rectangle.Empty;ShowTip("已复制");}}catch(Exception ex){ShowTip("复制失败");Log.Write(ex.ToString());}
         }
         void CopyAll(){try{if(allText.Length>0)Clipboard.SetText(allText);}catch(Exception ex){MessageBox.Show(ex.Message);}}
         protected override void OnPaint(PaintEventArgs e)
@@ -166,23 +229,18 @@ namespace SnapLite
                     for(int i=Math.Min(anchor,end);i<=Math.Max(anchor,end);i++){var r=cells[i].Rect;if(!r.IsEmpty)e.Graphics.FillRectangle(brush,r.X*zoom,r.Y*zoom,r.Width*zoom,r.Height*zoom);}
             }
             if(tip.Length>0)TextRenderer.DrawText(e.Graphics,tip,Font,new Point(3,3),Color.FromArgb(30,30,30),Color.White);
+            if(!copyBar.IsEmpty)
+            {
+                UiStyle.Panel(e.Graphics,copyBar,Color.White,UiStyle.Scale(PointToScreen(Point.Empty)));
+                TextRenderer.DrawText(e.Graphics,"复制",Font,copyBar,Color.FromArgb(39,103,215),TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter|TextFormatFlags.NoPadding);
+            }
         }
         protected override void Dispose(bool disposing)
         {
             bool release = disposing && !closed;
-            if (release) closed=true;
+            if (release){closed=true;if(tipTimer!=null){tipTimer.Stop();tipTimer.Dispose();tipTimer=null;}}
             base.Dispose(disposing);
             if(release){image.Dispose();if(menu!=null)menu.Dispose();}
-        }
-    }
-    sealed class SelectionMenu : ContextMenuStrip
-    {
-        readonly Action copy;
-        internal SelectionMenu(Action copy){this.copy=copy;}
-        protected override bool ProcessCmdKey(ref Message m,Keys keyData)
-        {
-            if(keyData==(Keys.Control|Keys.C)){copy();Close();return true;}
-            return base.ProcessCmdKey(ref m,keyData);
         }
     }
     static class TextUtil{internal static char LastChar(this string s){return s[s.Length-1];}}
