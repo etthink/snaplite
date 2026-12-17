@@ -124,7 +124,7 @@ namespace SnapLite
             }
             catch
             {
-                MessageBox.Show("轻截图已经在运行了，图标在任务栏右下角的托盘里（可能折叠在 ^ 中）。",
+                MessageBox.Show("轻截已有实例，但暂时无法通知它恢复托盘。请稍后再次启动；若仍异常，请结束旧进程后重启。",
                     "轻截图", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
         }
@@ -153,13 +153,13 @@ namespace SnapLite
             shotKey = Register(h, 1, ShotCands);
             pinKey = Register(h, 2, PinCands);
             host.Hotkey += OnHotkey;
-            BuildTray();
             host.TrayMessage += OnTrayMessage;
             host.TaskbarRestarted += delegate
             {
                 if (!host.IsDisposed && host.IsHandleCreated)
                     host.BeginInvoke((MethodInvoker)delegate { if (Tray != null) Tray.EnsureRegistered(); });
             };
+            BuildTray();
             StartHintListener();
             StartHousekeeping();
         }
@@ -482,7 +482,6 @@ namespace SnapLite
         IntPtr hwnd;
         bool? registered;
         bool disposed;
-        public bool ExtendedCallbacks { get; private set; }
 
         public ShellTray(HostForm host, Icon icon, ContextMenuStrip menu, string tip)
         {
@@ -537,8 +536,8 @@ namespace SnapLite
                 {
                     var version = MakeData(hwnd, 0);
                     version.uTimeoutOrVersion = 3; // NOTIFYICON_VERSION，保留旧回调布局
-                    ExtendedCallbacks = ShellNotify(NIM_SETVERSION, ref version);
-                    TrayLog.Write("NIM_ADD succeeded; version 3: " + ExtendedCallbacks);
+                    bool versionSet = ShellNotify(NIM_SETVERSION, ref version);
+                    TrayLog.Write("NIM_ADD succeeded; version 3: " + versionSet);
                 }
             }
             if (registered != ok)
