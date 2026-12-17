@@ -1,0 +1,47 @@
+name: Publish SnapLite v0.3.0-alpha.7
+on:
+  push:
+    branches: [rewrite/snaplite-v0.3]
+    paths: ['.github/workflows/publish-native-clipboard.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: snaplite-v0.3.0-alpha.7
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v0.3.0-alpha.7
+      TESTED_SHA: 0a267a56fb0255289289d0a84ec0c13625316b52
+      RUN_ID: '50187658614'
+    steps:
+      - name: Verify tested Windows package
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq .head_sha)" = "$TESTED_SHA"
+          test "$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq .conclusion)" = success
+          gh run download "$RUN_ID" --name SnapLite-v03-win-x64 --dir SnapLite
+          test -f SnapLite/SnapLite.exe
+          for check in 'pass=True' 'auto_crop_ocr=True' 'force_image_signature=True' 'clipboard_png_present=True' 'export_signature_and_formats=True'; do grep -Fq "$check" SnapLite/ui-smoke.txt; done
+          zip -q -r "SnapLite-$TAG-win-x64.zip" SnapLite
+          sha256sum "SnapLite-$TAG-win-x64.zip" > "SnapLite-$TAG-win-x64.zip.sha256"
+      - name: Publish preview
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then echo "Release exists"; exit 0; fi
+          cat > notes.md <<'EOF'
+          ## SnapLite 0.3 Alpha 7
+          - 修复符合尺寸条件的图片复制/保存时因右下角内容复杂而漏加二维码。
+          - 短边不足600px仍不加；空闲角落原尺寸添加，内容密集时在输出底部增加白色署名区域，保留原图内容。输出高度可能增加。
+          - 原生 Windows 剪贴板 CF_DIB 与 PNG 均写入同一最终图像，自动测试直接解码两个格式，验证二维码及像素一致。
+          - 已有署名不重复增加；保留原图显示和截图选字逻辑。
+          - Windows 构建和自动回归测试通过。真实外部应用粘贴仍需本机验证。
+          测试：https://github.com/etthink/snaplite/actions/runs/50187658614
+          EOF
+          gh release create "$TAG" "SnapLite-$TAG-win-x64.zip" "SnapLite-$TAG-win-x64.zip.sha256" --target "$TESTED_SHA" --title "SnapLite 0.3 · 剪贴板二维码修复" --notes-file notes.md --prerelease
