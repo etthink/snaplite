@@ -1,0 +1,28 @@
+name: CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows-build:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile actual Windows source and run layout regression
+        shell: powershell
+        run: ./tests/ci.ps1
+      - name: Python OCR syntax
+        shell: powershell
+        run: python -m py_compile ocr/server.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SnapLite-ci-build
+          path: build-ci/SnapLite.exe
+          if-no-files-found: error
+          retention-days: 7
