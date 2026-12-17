@@ -61,11 +61,52 @@ namespace SnapLite
                     case "取字":Poly(P(4,9),P(4,4),P(9,4));Poly(P(15,4),P(20,4),P(20,9));Poly(P(20,15),P(20,20),P(15,20));Poly(P(9,20),P(4,20),P(4,15));L(8,9,16,9);L(8,12,16,12);L(8,15,13,15);break;
                     case "贴图":Poly(P(13,3),P(21,11),P(18,13),P(15,13),P(13,18),P(6,11),P(11,9),P(11,6),P(13,3));L(9.5f,14.5f,4,20);break;
                     case "保存":Poly(P(5,4),P(16,4),P(20,8),P(20,20),P(4,20),P(4,4),P(5,4));g.DrawRectangle(p,8,4,7,6);g.DrawRectangle(p,8,14,8,6);break;
+                    case "复制图片":g.DrawRectangle(p,8,8,12,12);Poly(P(16,8),P(16,4),P(4,4),P(4,16),P(8,16));break;
+                    case "复制文字":g.DrawRectangle(p,6,4,12,16);L(9,8,15,8);L(9,12,15,12);L(9,16,13,16);break;
+                    case "全部文字":Poly(P(4,8),P(4,4),P(8,4));Poly(P(16,4),P(20,4),P(20,8));Poly(P(20,16),P(20,20),P(16,20));Poly(P(8,20),P(4,20),P(4,16));L(8,9,16,9);L(8,12,16,12);L(8,15,16,15);break;
                     case "取消":L(6,6,18,18);L(18,6,6,18);break;
                     case "复制":Poly(P(4,12),P(9,17),P(20,6));break;
                 }
             }
             return image;
+        }
+        internal sealed class MenuRenderer : ToolStripProfessionalRenderer
+        {
+            internal MenuRenderer():base(new MenuColors()){RoundedEdges=false;}
+            protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
+            {e.Graphics.Clear(Color.White);}
+            protected override void OnRenderImageMargin(ToolStripRenderEventArgs e)
+            {using(var b=new SolidBrush(Color.White))e.Graphics.FillRectangle(b,e.AffectedBounds);}
+            protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+            {using(var p=new Pen(Color.FromArgb(220,224,231)))e.Graphics.DrawRectangle(p,0,0,e.ToolStrip.Width-1,e.ToolStrip.Height-1);}
+            protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+            {
+                if(!e.Item.Enabled||!e.Item.Selected)return;
+                float d=e.ToolStrip.Tag is float f?f:1f;
+                int inset=Px(2,d);
+                using(var path=Round(new RectangleF(inset,inset,e.Item.Width-2*inset,e.Item.Height-2*inset),5*d))
+                using(var b=new SolidBrush(Color.FromArgb(232,240,253)))
+                {var old=e.Graphics.SmoothingMode;e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;e.Graphics.FillPath(b,path);e.Graphics.SmoothingMode=old;}
+            }
+            protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+            {
+                e.TextColor=!e.Item.Enabled?Color.FromArgb(165,170,179):e.Item.Selected?Blue:Ink;
+                base.OnRenderItemText(e);
+            }
+            protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+            {
+                float d=e.ToolStrip.Tag is float f?f:1f;
+                using(var pen=new Pen(Color.FromArgb(229,232,237)))
+                    e.Graphics.DrawLine(pen,Px(10,d),e.Item.Height/2,e.Item.Width-Px(10,d),e.Item.Height/2);
+            }
+            sealed class MenuColors:ProfessionalColorTable
+            {
+                public override Color ToolStripDropDownBackground=>Color.White;
+                public override Color ImageMarginGradientBegin=>Color.White;
+                public override Color ImageMarginGradientMiddle=>Color.White;
+                public override Color ImageMarginGradientEnd=>Color.White;
+                public override Color MenuBorder=>Color.FromArgb(220,224,231);
+            }
         }
         internal sealed class Renderer : ToolStripRenderer
         {

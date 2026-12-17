@@ -22,10 +22,6 @@ namespace SnapLite
         readonly ToolStrip bar;
         readonly ToolStripLabel status;
         float toolbarScale;
-        static string saveDirectory=Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
-        static int saveFormat=1;
-        static readonly string SavePrefs=System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SnapLite","save-preferences.txt");
-        static bool prefsLoaded;
         readonly Dictionary<ToolStripItem,string> iconNames=new Dictionary<ToolStripItem,string>();
         Tool tool=Tool.Select;
         Color color=Color.Red;
@@ -283,7 +279,7 @@ namespace SnapLite
         void CopySelection()
         {
             if(selection.IsEmpty)return;CommitText();
-            try{using(var bmp=RenderSelection())Clipboard.SetImage(bmp);Close();}catch(Exception ex){status.Text="复制失败";Log.Write(ex.ToString());}
+            try{using(var bmp=RenderSelection())ExportSignature.CopyImage(bmp);Close();}catch(Exception ex){status.Text="复制失败";Log.Write(ex.ToString());}
         }
         void PinSelection()
         {
@@ -298,32 +294,8 @@ namespace SnapLite
         void SaveSelection()
         {
             if(selection.IsEmpty)return;CommitText();
-            if(!prefsLoaded)
-            {
-                prefsLoaded=true;
-                try
-                {
-                    var lines=System.IO.File.ReadAllLines(SavePrefs);
-                    if(lines.Length>0&&System.IO.Directory.Exists(lines[0]))saveDirectory=lines[0];
-                    if(lines.Length>1&&lines[1]=="2")saveFormat=2;
-                }
-                catch{}
-            }
-            using(var dlg=new SaveFileDialog{Filter="PNG 图片|*.png|JPEG 图片|*.jpg;*.jpeg",FilterIndex=saveFormat,AddExtension=true,
-                DefaultExt=saveFormat==2?"jpg":"png",InitialDirectory=saveDirectory,FileName="SnapLite-"+DateTime.Now.ToString("yyyyMMdd-HHmmss")})
-                if(dlg.ShowDialog(this)==DialogResult.OK)
-                {
-                    try
-                    {
-                        using(var bmp=RenderSelection())ExportSignature.Save(bmp,dlg.FileName);
-                        saveDirectory=System.IO.Path.GetDirectoryName(dlg.FileName);
-                        string ext=System.IO.Path.GetExtension(dlg.FileName);
-                        saveFormat=ext.Equals(".jpg",StringComparison.OrdinalIgnoreCase)||ext.Equals(".jpeg",StringComparison.OrdinalIgnoreCase)?2:1;
-                        try{System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(SavePrefs));System.IO.File.WriteAllLines(SavePrefs,new[]{saveDirectory,saveFormat.ToString()});}catch{}
-                        Close();
-                    }
-                    catch(Exception ex){status.Text="保存失败";Log.Write(ex.ToString());}
-                }
+            try{using(var bmp=RenderSelection())if(ImageOutput.SaveWithDialog(this,bmp))Close();}
+            catch(Exception ex){status.Text="保存失败";Log.Write(ex.ToString());}
         }
         async void CopyText()
         {
@@ -410,8 +382,9 @@ namespace SnapLite
                         pin.Show();bool copied=pin.TestSelectionCopy(items,out string actual);
                         detail="overlay_retained="+selected+"\ncrop_width="+crop.Width+"\npin_visible="+pin.Visible+"\nselected_text="+actual+"\nclipboard_selection="+copied+"\nselection_repeated=True\ndpi_icon_scaling="+dpiOk;
                         bool exportOk=ExportSignature.SmokeTest();
-                        detail+="\nexport_signature_and_formats="+exportOk;
-                        return selected&&pin.Visible&&copied&&dpiOk&&exportOk;
+                        bool menuOk=PinWindow.TestImageMenu();
+                        detail+="\nexport_signature_and_formats="+exportOk+"\npin_menu_and_image_output="+menuOk;
+                        return selected&&pin.Visible&&copied&&dpiOk&&exportOk&&menuOk;
                     }
                 }
             }

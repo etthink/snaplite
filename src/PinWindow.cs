@@ -19,6 +19,10 @@ namespace SnapLite
         bool selecting,moving, closed, loading;
         Point mouseStart, locationStart;
         ContextMenuStrip menu;
+        ToolStripMenuItem copyImageItem,saveItem,copySelectedItem,copyAllItem,closeItem;
+        Font menuFont;
+        float menuScale;
+        bool saving;
         Rectangle copyBar;
         bool pressingCopy;
         System.Windows.Forms.Timer tipTimer;
@@ -26,17 +30,30 @@ namespace SnapLite
         internal PinWindow(Bitmap bmp,bool runOcr=true,Point? at=null)
         {
             image=bmp;this.runOcr=runOcr;
+            // The pin owns this bitmap. Apply once, then use the same pixels for all image output.
+            ExportSignature.Apply(image);
             FormBorderStyle=FormBorderStyle.None;TopMost=true;ShowInTaskbar=false;DoubleBuffered=true;KeyPreview=true;
             StartPosition=at.HasValue?FormStartPosition.Manual:FormStartPosition.CenterScreen;
             var screen=Screen.FromPoint(at??Cursor.Position).WorkingArea;
             zoom=Math.Min(1f,Math.Min((float)(screen.Width-40)/bmp.Width,(float)(screen.Height-40)/bmp.Height));
             ResizeImage();
             if(at.HasValue)Location=new Point(Math.Max(screen.Left,Math.Min(screen.Right-Width,at.Value.X)),Math.Max(screen.Top,Math.Min(screen.Bottom-Height,at.Value.Y)));
-            menu=new ContextMenuStrip();
-            menu.Items.Add("复制图片",null,(s,e)=>{try{Clipboard.SetImage(image);}catch(Exception ex){MessageBox.Show(ex.Message);}});
-            menu.Items.Add("复制选中文字",null,(s,e)=>CopySelection());
-            menu.Items.Add("复制全部文字",null,(s,e)=>CopyAll());
-            menu.Items.Add("关闭",null,(s,e)=>{if(!closed)BeginInvoke((Action)(()=>{if(!closed)Close();}));});
+            menu=new ContextMenuStrip{ShowImageMargin=true,ShowCheckMargin=false,Renderer=new UiStyle.MenuRenderer(),
+                BackColor=Color.White,ForeColor=UiStyle.Ink,Padding=new Padding(4)};
+            copyImageItem=MenuItem("复制图片","",CopyImage);
+            saveItem=MenuItem("保存图片","Ctrl+S",()=>Defer(SaveImage));
+            copySelectedItem=MenuItem("复制选中文字","Ctrl+C",CopySelection);
+            copyAllItem=MenuItem("复制全部文字","Shift+C",CopyAll);
+            closeItem=MenuItem("关闭贴图","Esc",()=>Defer(Close));
+            menu.Items.AddRange(new ToolStripItem[]{copyImageItem,saveItem,new ToolStripSeparator(),
+                copySelectedItem,copyAllItem,new ToolStripSeparator(),closeItem});
+            menu.Opening+=(s,e)=>
+            {
+                copySelectedItem.Enabled=anchor>=0&&end>=0;
+                copyAllItem.Enabled=allText.Length>0;
+                copyImageItem.ShortcutKeyDisplayString=copySelectedItem.Enabled?"":"Ctrl+C";
+                ConfigureMenu(UiStyle.Scale(Cursor.Position));
+            };
             ContextMenuStrip=menu;
             Shown+=(s,e)=>{if(this.runOcr)Recognize();else tip="";};
             MouseDown+=OnDown;MouseMove+=OnMove;MouseUp+=OnUp;
@@ -45,10 +62,57 @@ namespace SnapLite
             KeyDown+=(s,e)=>
             {
                 if(e.KeyCode==Keys.Escape)Close();
-                else if(e.Control&&e.KeyCode==Keys.C){if(anchor>=0)CopySelection();else try{Clipboard.SetImage(image);}catch{}}
+                else if(e.Control&&e.KeyCode==Keys.C){if(anchor>=0)CopySelection();else CopyImage();}
                 else if(e.Shift&&e.KeyCode==Keys.C)CopyAll();
                 else if(e.Control&&e.KeyCode==Keys.A&&cells.Count>0){anchor=0;end=cells.Count-1;Invalidate();}
             };
+        }
+        ToolStripMenuItem MenuItem(string title,string shortcut,Action action)
+        {
+            var item=new ToolStripMenuItem(title){ShortcutKeyDisplayString=shortcut,ShowShortcutKeys=true,
+                ImageScaling=ToolStripItemImageScaling.None,AutoSize=true};
+            item.Click+=(s,e)=>{if(!closed)action();};
+            return item;
+        }
+        void ConfigureMenu(float dpi)
+        {
+            if(Math.Abs(menuScale-dpi)<.001f)return;
+            menuScale=dpi;menu.SuspendLayout();
+            try
+            {
+                var oldFont=menuFont;
+                menuFont=new Font("Microsoft YaHei UI",UiStyle.Px(13,dpi),GraphicsUnit.Pixel);
+                menu.Font=menuFont;oldFont?.Dispose();
+                menu.Tag=dpi;menu.Padding=new Padding(UiStyle.Px(4,dpi));
+                menu.ImageScalingSize=new Size(UiStyle.Px(18,dpi),UiStyle.Px(18,dpi));
+                var items=new[]{copyImageItem,saveItem,copySelectedItem,copyAllItem,closeItem};
+                var icons=new[]{"复制图片","保存","复制文字","全部文字","取消"};
+                for(int i=0;i<items.Length;i++)
+                {
+                    var old=items[i].Image;
+                    items[i].Image=UiStyle.Icon(icons[i],UiStyle.Px(18,dpi),i==4?Color.FromArgb(180,75,75):UiStyle.Ink);
+                    items[i].Padding=new Padding(UiStyle.Px(7,dpi),UiStyle.Px(5,dpi),UiStyle.Px(13,dpi),UiStyle.Px(5,dpi));
+                    old?.Dispose();
+                }
+            }
+            finally{menu.ResumeLayout(true);}
+        }
+        void Defer(Action action)
+        {
+            if(closed||!IsHandleCreated)return;
+            BeginInvoke((Action)(()=>{if(!closed)action();}));
+        }
+        void CopyImage()
+        {
+            try{ExportSignature.CopyImage(image);ShowTip("已复制图片");}
+            catch(Exception ex){ShowTip("复制失败");Log.Write(ex.ToString());}
+        }
+        void SaveImage()
+        {
+            if(closed||saving)return;saving=true;
+            try{if(ImageOutput.SaveWithDialog(this,image))ShowTip("已保存图片");}
+            catch(Exception ex){ShowTip("保存失败");Log.Write(ex.ToString());}
+            finally{saving=false;}
         }
         void ResizeImage()
         {
@@ -61,7 +125,7 @@ namespace SnapLite
             try
             {
                 var items=await Task.Run(()=>{
-                    using(copy){int ms;string err;var result=LocalOcr.RecognizeItems(copy,out ms,out err);
+                    using(copy){ExportSignature.MaskSignatureForOcr(copy);int ms;string err;var result=LocalOcr.RecognizeItems(copy,out ms,out err);
                     if(result==null)throw new InvalidOperationException(err);return result;}
                 });
                 if(closed||IsDisposed)return;
@@ -131,7 +195,8 @@ namespace SnapLite
         }
         protected override bool ProcessCmdKey(ref Message msg,Keys keyData)
         {
-            if(keyData==(Keys.Control|Keys.C)&&anchor>=0){CopySelection();return true;}
+            if(keyData==(Keys.Control|Keys.C)){if(anchor>=0)CopySelection();else CopyImage();return true;}
+            if(keyData==(Keys.Control|Keys.S)){Defer(SaveImage);return true;}
             if(keyData==(Keys.Shift|Keys.C)){CopyAll();return true;}
             if(keyData==Keys.Escape&&!copyBar.IsEmpty){copyBar=Rectangle.Empty;Invalidate();return true;}
             return base.ProcessCmdKey(ref msg,keyData);
@@ -235,12 +300,64 @@ namespace SnapLite
                 TextRenderer.DrawText(e.Graphics,"复制",Font,copyBar,Color.FromArgb(39,103,215),TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter|TextFormatFlags.NoPadding);
             }
         }
+        internal static bool TestImageMenu()
+        {
+            using(var raw=new Bitmap(1000,700))
+            {
+                using(var g=Graphics.FromImage(raw))g.Clear(Color.White);
+                // Exercise the actual pin constructor and its right-click menu.
+                using(var pin=new PinWindow(new Bitmap(raw),false))
+                {
+                    pin.Show();
+                    bool ok=ExportSignature.HasSignature(pin.image)&&!ExportSignature.Apply(pin.image);
+                    foreach(float scale in new[]{1f,1.25f,1.5f,2f,2.5f})
+                    {
+                        pin.ConfigureMenu(scale);
+                        foreach(var item in new[]{pin.copyImageItem,pin.saveItem,pin.copySelectedItem,pin.copyAllItem,pin.closeItem})
+                            ok=ok&&item.Image!=null&&item.Image.Width==UiStyle.Px(18,scale);
+                    }
+                    for(int i=0;i<3;i++)
+                    {
+                        pin.menu.Show(pin,new Point(8,8));
+                        Application.DoEvents();
+                        ok=ok&&pin.menu.Visible&&pin.saveItem.Available&&!pin.copySelectedItem.Enabled;
+                        pin.copyImageItem.PerformClick();
+                        pin.menu.Close();
+                        Application.DoEvents();
+                        using(var copied=Clipboard.GetImage())
+                        {
+                            if(copied==null)return false;
+                            using(var bitmap=new Bitmap(copied))ok=ok&&ExportSignature.HasSignature(bitmap)&&!ExportSignature.Apply(bitmap);
+                        }
+                    }
+                    string path=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"SnapLite-pin-"+Guid.NewGuid().ToString("N")+".png");
+                    try
+                    {
+                        ExportSignature.Save(pin.image,path);
+                        using(var saved=(Bitmap)Image.FromFile(path))
+                            ok=ok&&saved.Size==raw.Size&&ExportSignature.HasSignature(saved)&&!ExportSignature.Apply(saved);
+                    }
+                    finally{if(System.IO.File.Exists(path))System.IO.File.Delete(path);}
+                    return ok&&!ExportSignature.HasSignature(raw);
+                }
+            }
+        }
         protected override void Dispose(bool disposing)
         {
             bool release = disposing && !closed;
             if (release){closed=true;if(tipTimer!=null){tipTimer.Stop();tipTimer.Dispose();tipTimer=null;}}
+            if(release&&menu!=null){menu.Close();ContextMenuStrip=null;}
             base.Dispose(disposing);
-            if(release){image.Dispose();if(menu!=null)menu.Dispose();}
+            if(release)
+            {
+                image.Dispose();
+                if(menu!=null)
+                {
+                    foreach(ToolStripItem item in menu.Items){var bitmap=item.Image;item.Image=null;bitmap?.Dispose();}
+                    menu.Dispose();
+                }
+                menuFont?.Dispose();
+            }
         }
     }
     static class TextUtil{internal static char LastChar(this string s){return s[s.Length-1];}}

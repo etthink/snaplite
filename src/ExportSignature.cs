@@ -88,10 +88,33 @@ namespace SnapLite
         static int Diff(Color a,Color b)
         {return Math.Max(Math.Abs(a.R-b.R),Math.Max(Math.Abs(a.G-b.G),Math.Abs(a.B-b.B)));}
 
+        // Identify our own QR at the expected position (including JPEG round trips).
+        // Ignore the central logo and compare module centres, not exact compressed pixels.
+        internal static bool HasSignature(Bitmap image)
+        {
+            var card=CardBounds(image.Size);if(card.IsEmpty)return false;
+            int m=card.Width/41,qx=card.X+2*m,qy=card.Y+2*m,match=0,total=0;
+            for(int y=0;y<37;y++)for(int x=0;x<37;x++)
+            {
+                if(Math.Abs(x-18)<=5&&Math.Abs(y-18)<=5)continue;
+                var c=image.GetPixel(qx+x*m+m/2,qy+y*m+m/2);
+                int lum=(c.R*299+c.G*587+c.B*114)/1000;
+                bool black=Rows[y][x]=='1';
+                if(black?lum<90:lum>180)match++;
+                total++;
+            }
+            return total>0&&match>=total*.95;
+        }
+        internal static void MaskSignatureForOcr(Bitmap image)
+        {
+            if(!HasSignature(image))return;
+            var r=CardBounds(image.Size);r.Inflate(3,4);
+            using(var g=Graphics.FromImage(image))g.FillRectangle(Brushes.White,r);
+        }
         internal static bool Apply(Bitmap image)
         {
             var card=CardBounds(image.Size);
-            if(card.IsEmpty||!Quiet(image,card))return false;
+            if(card.IsEmpty||HasSignature(image)||!Quiet(image,card))return false;
             int module=card.Width/41,qr=37*module,pad=2*module;
             int qx=card.Left+pad,qy=card.Top+pad;
             using(var g=Graphics.FromImage(image))
@@ -159,9 +182,16 @@ namespace SnapLite
             }
             return true;
         }
+        internal static void CopyImage(Bitmap image)
+        {
+            using(var copy=new Bitmap(image)){Apply(copy);System.Windows.Forms.Clipboard.SetImage(copy);}
+        }
         internal static void Save(Bitmap image,string path)
         {
-            Apply(image); // only the rendered export copy is modified, never clipboard/pin/OCR.
+            using(var copy=new Bitmap(image)){Apply(copy);WriteImage(copy,path);}
+        }
+        static void WriteImage(Bitmap image,string path)
+        {
             string ext=Path.GetExtension(path);
             if(ext.Equals(".jpg",StringComparison.OrdinalIgnoreCase)||ext.Equals(".jpeg",StringComparison.OrdinalIgnoreCase))
             {
@@ -185,6 +215,8 @@ namespace SnapLite
                 using(var g=Graphics.FromImage(busy)){g.Clear(Color.White);var r=CardBounds(busy.Size);g.FillRectangle(Brushes.Black,r.X+8,r.Y+8,3,24);}
                 var card=CardBounds(blank.Size);
                 bool ok=card.Width>0&&!Apply(small)&&!Apply(busy)&&Apply(blank)&&blank.GetPixel(1,1).ToArgb()==Color.White.ToArgb();
+                ok=ok&&HasSignature(blank)&&!Apply(blank);
+                using(var masked=new Bitmap(blank)){MaskSignatureForOcr(masked);ok=ok&&!HasSignature(masked)&&masked.GetPixel(card.X+card.Width/2,card.Y+card.Height/2).ToArgb()==Color.White.ToArgb();}
                 // Verify black QR finder pixel and white quiet zone (not just card background).
                 int m=card.Width/41,qx=card.X+2*m,qy=card.Y+2*m;
                 ok=ok&&blank.GetPixel(qx+4*m,qy+4*m).ToArgb()==Color.Black.ToArgb()&&blank.GetPixel(qx+m,qy+m).ToArgb()==Color.White.ToArgb();
@@ -199,9 +231,9 @@ namespace SnapLite
                         using(var g=Graphics.FromImage(jpg))g.Clear(Color.White);
                         Save(png,Path.Combine(dir,"sample.png"));Save(jpg,Path.Combine(dir,"sample.jpg"));
                     }
-                    using(var png=Image.FromFile(Path.Combine(dir,"sample.png")))
-                    using(var jpg=Image.FromFile(Path.Combine(dir,"sample.jpg")))
-                        ok=ok&&png.RawFormat.Guid==ImageFormat.Png.Guid&&jpg.RawFormat.Guid==ImageFormat.Jpeg.Guid&&png.Size==jpg.Size&&png.Width==640&&png.Height==600;
+                    using(var png=(Bitmap)Image.FromFile(Path.Combine(dir,"sample.png")))
+                    using(var jpg=(Bitmap)Image.FromFile(Path.Combine(dir,"sample.jpg")))
+                        ok=ok&&png.RawFormat.Guid==ImageFormat.Png.Guid&&jpg.RawFormat.Guid==ImageFormat.Jpeg.Guid&&png.Size==jpg.Size&&png.Width==640&&png.Height==600&&HasSignature(png)&&HasSignature(jpg)&&!Apply(png)&&!Apply(jpg);
                 }
                 finally{Directory.Delete(dir,true);}
                 return ok;
