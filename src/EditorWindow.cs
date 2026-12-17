@@ -134,7 +134,7 @@ namespace SnapLite
                     case Tool.Mosaic:
                         if(r.Width<1||r.Height<1)break;
                         if(preview){g.DrawRectangle(p,r);break;}
-                        using(var patch=image.Clone(r,PixelFormat.Format32bppArgb))
+                        using(var patch=history.Peek().Clone(r,PixelFormat.Format32bppArgb))
                         using(var tiny=new Bitmap(Math.Max(1,r.Width/12),Math.Max(1,r.Height/12)))
                         {
                             using(var tg=Graphics.FromImage(tiny))tg.DrawImage(patch,0,0,tiny.Width,tiny.Height);
@@ -171,8 +171,9 @@ namespace SnapLite
             if(busy)return;busy=true;info.Text="识别中…";
             try
             {
+                var copy = new Bitmap(image);
                 string text=await Task.Run(()=>{
-                    using(var copy=new Bitmap(image))
+                    using(copy)
                     {
                         int ms;string err;var items=LocalOcr.RecognizeItems(copy,out ms,out err);
                         if(items==null)throw new InvalidOperationException(err);
@@ -188,8 +189,8 @@ namespace SnapLite
         }
         protected override void Dispose(bool disposing)
         {
-            if(disposing){if(image!=null){image.Dispose();image=null;}foreach(var b in history)b.Dispose();history.Clear();}
             base.Dispose(disposing);
+            if(disposing){if(image!=null){image.Dispose();image=null;}foreach(var b in history)b.Dispose();history.Clear();}
         }
     }
 }

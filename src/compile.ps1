@@ -21,6 +21,11 @@ try {
     if (-not $p.WaitForExit(180000)) { $p.Kill(); throw 'OCR 自检超时' }
     if (Test-Path $report) { Get-Content $report -Encoding UTF8 }
     if ($p.ExitCode -ne 0 -or -not (Test-Path $report)) { throw 'OCR 自检失败' }
+    $uiReport = Join-Path $stage 'ui-smoke.txt'
+    $p = Start-Process -FilePath (Join-Path $stage 'SnapLite.exe') -ArgumentList @('--ui-smoke-test', ('"' + $uiReport + '"')) -PassThru
+    if (-not $p.WaitForExit(45000)) { $p.Kill(); throw 'UI 自检超时' }
+    if (Test-Path $uiReport) { Get-Content $uiReport -Encoding UTF8 }
+    if ($p.ExitCode -ne 0 -or -not (Test-Path $uiReport)) { throw 'UI 自检失败' }
   }
   if (Get-Process SnapLite -ErrorAction SilentlyContinue) { throw '请先退出 SnapLite，再发布。' }
   if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }

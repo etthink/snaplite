@@ -248,6 +248,7 @@ namespace SnapLite
             timer.Tick += (s, e) =>
             {
                 timer.Stop(); timer.Dispose();
+                bool opened = false;
                 try
                 {
                     var area = SystemInformation.VirtualScreen;
@@ -259,13 +260,16 @@ namespace SnapLite
                             if (selector.ShowDialog() == DialogResult.OK)
                             {
                                 var image = desktop.Clone(selector.Selection, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-                                new EditorWindow(image).Show();
+                                var editor = new EditorWindow(image);
+                                editor.FormClosed += (sender, args) => { if (wasVisible && !closing && !Visible) ShowController(); };
+                                editor.Show();
+                                opened = true;
                             }
                         }
                     }
                 }
                 catch (Exception ex) { Log.Write(ex.ToString()); MessageBox.Show("截图失败：" + ex.Message, "轻截"); }
-                finally { capturing = false; if (wasVisible && !closing) ShowController(); }
+                finally { capturing = false; if (wasVisible && !closing && !opened) ShowController(); }
             };
             timer.Start();
         }

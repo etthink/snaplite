@@ -147,8 +147,10 @@ namespace SnapLite
         }
         protected override void Dispose(bool disposing)
         {
-            if(disposing&&!closed){closed=true;image.Dispose();if(menu!=null)menu.Dispose();}
+            bool release = disposing && !closed;
+            if (release) closed=true;
             base.Dispose(disposing);
+            if(release){image.Dispose();if(menu!=null)menu.Dispose();}
         }
     }
     static class TextUtil{internal static char LastChar(this string s){return s[s.Length-1];}}

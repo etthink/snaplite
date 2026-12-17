@@ -15,9 +15,10 @@ namespace SnapLite
         internal RegionSelector(Bitmap image, Rectangle desktopBounds)
         {
             desktop = image;
-            Bounds = desktopBounds;
             StartPosition = FormStartPosition.Manual;
             FormBorderStyle = FormBorderStyle.None;
+            AutoScaleMode = AutoScaleMode.None;
+            Bounds = desktopBounds;
             ShowInTaskbar = false;
             TopMost = true;
             KeyPreview = true;
@@ -71,7 +72,7 @@ namespace SnapLite
 
         void DrawMagnifier(Graphics g)
         {
-            if (!ClientRectangle.Contains(current)) return;
+            if (!ClientRectangle.Contains(current) || current.X >= desktop.Width || current.Y >= desktop.Height) return;
             int x = Math.Min(Math.Max(0,current.X+24), Math.Max(0,Width-126));
             int y = Math.Min(Math.Max(0,current.Y+24), Math.Max(0,Height-144));
             var source = Rectangle.Intersect(new Rectangle(current.X-10,current.Y-10,21,21), new Rectangle(Point.Empty,desktop.Size));
