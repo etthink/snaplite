@@ -11,7 +11,7 @@ AIGC:
 
 # 轻截 SnapLite
 
-Windows 上的轻量截图工具，交互界面参照 PixPin：**只做四件事——截图、标注、贴图、直接取字**。托盘常驻，默认 `F1` 截图、`F3` 贴图（被占用会自动换备用键，以托盘显示为准）。
+Windows 上的轻量截图工具，交互界面参照 PixPin：**只做四件事——截图、标注、贴图、直接取字**。托盘常驻，优先 `F7` 截图、`F8` 贴图（被占用会自动换备用键，以托盘显示为准）。
 
 图内选字采用纯 C# SimdPaddleOCR（PP-OCRv6 Small），直接在内存中识别；模型随 DLL 发布，不需要 Python、HTTP 服务或原生 ONNX Runtime。
 
@@ -49,14 +49,14 @@ Windows 上的轻量截图工具，交互界面参照 PixPin：**只做四件事
 
 ### 托盘
 
-左键单击托盘图标＝截图，右键菜单只有：截图、从剪贴板贴图、退出。退出会注销热键、释放托盘并释放 OCR 模型。托盘由 Windows 原生接口注册，失败自动重试，Explorer 重启或重复启动时恢复。Windows 11 可能默认将图标收入 `^` 溢出区，是否常显由系统设置决定。注册失败日志：`%LOCALAPPDATA%\SnapLite\tray.log`。
+左键单击托盘图标＝截图，右键菜单：截图、从剪贴板贴图、运行状态、退出。退出会注销热键、释放托盘并释放 OCR 模型。托盘由 Windows 原生接口注册，失败自动重试，Explorer 重启或重复启动时恢复。Windows 11 可能默认将图标收入 `^` 溢出区，是否常显由系统设置决定。注册失败日志：`%LOCALAPPDATA%\SnapLite\tray.log`。
 
 ## 快速开始
 
 1. 构建环境：Windows x64、.NET Framework 4.8、.NET 10 SDK（仅构建需要 SDK）。
 2. 在项目根目录执行 `powershell -ExecutionPolicy Bypass -File .\src\compile.ps1 -SmokeTest`，首次构建从 NuGet 还原依赖。
 3. 运行 `dist\SnapLite\SnapLite.exe`。发布时复制整个 `dist\SnapLite` 目录，不要只复制 exe。
-4. F1 截图，F3 贴图；实际热键以托盘提示为准。贴图自动 OCR，拖动选字。
+4. F7 截图，F8 贴图；实际热键以托盘提示为准。贴图自动 OCR，拖动选字。
 
 源码：`src/SnapLite.cs`（界面及托盘）、`src/OcrLocal.cs`（OCR）、`src/SnapLite.csproj`（依赖）、`src/compile.ps1`（编译及发布）。
 
@@ -73,3 +73,6 @@ Windows 上的轻量截图工具，交互界面参照 PixPin：**只做四件事
 3. **界面保持克制**：浅色圆角、单行图标、无外描边、hover 只轻微提亮；不要退回深色大色块 + 成排双字按钮，也不再加回非核心功能。
 
 详见 [docs](<docs/01-使用说明.md>)；界面预览见 [选区与放大镜](<docs/预览-选区放大镜.png>)、[编辑工具栏](<docs/预览-新版工具栏.png>)。
+
+
+Beta 2 启动时显示简洁状态窗，列出实际注册的热键（优先 F7/F8），可以截图、贴图、恢复托盘、查看日志及隐藏。若托盘不可用，保留状态窗作为操作入口。请先退出所有旧版 SnapLite 进程再启动新版本。
