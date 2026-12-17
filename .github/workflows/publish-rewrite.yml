@@ -1,0 +1,65 @@
+name: Publish SnapLite v0.3.0-alpha.1
+
+on:
+  push:
+    branches: [rewrite/snaplite-v0.3]
+    paths: ['.github/workflows/publish-rewrite.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: snaplite-v0.3.0-alpha.1
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v0.3.0-alpha.1
+      TESTED_SHA: f50c7269b4012b222f90e0993a96b65eaace4f8e
+      RUN_ID: '50147549825'
+    steps:
+      - name: Verify and download tested Windows build
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq .head_sha)" = "$TESTED_SHA"
+          test "$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq .conclusion)" = success
+          gh run download "$RUN_ID" --name SnapLite-v03-win-x64 --dir SnapLite
+          test -f SnapLite/SnapLite.exe
+          grep -q 'pass=True' SnapLite/ui-smoke.txt
+          grep -q 'shot_key=F7' SnapLite/ui-smoke.txt
+          grep -q 'pin_key=F8' SnapLite/ui-smoke.txt
+          cat SnapLite/ui-smoke.txt
+          zip -q -r "SnapLite-$TAG-win-x64.zip" SnapLite
+          sha256sum "SnapLite-$TAG-win-x64.zip" > "SnapLite-$TAG-win-x64.zip.sha256"
+      - name: Publish preview release
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then echo "Release exists"; exit 0; fi
+          cat > notes.md <<'EOF'
+          ## SnapLite 0.3 重写预览
+
+          Windows x64 便携版。先在任务管理器退出所有旧版 SnapLite.exe，再解压整个目录，运行 SnapLite.exe。需要 .NET Framework 4.8，无需 Python 或 SDK。
+
+          - 全新 WinForms 入口、托盘、热键、截图选区、标注和贴图界面，不继承旧版桌面宿主代码。
+          - 启动即显示控制窗，实际注册热键可见；F7 截图、F8 贴图优先，贴图前先复制图片。
+          - 保留已经验证的纯 C# PP-OCRv6 Small 模块。
+          - 日志、恢复托盘、重复启动唤醒控制窗。
+          - 截图框选后进入独立编辑窗。尚未复刻旧版像素级工具栏、窗口自动吸附。
+
+          ## Windows CI 自动验收结果
+
+          完整目录 31.95 MiB。F7/F8 实际注册成功，模拟 WM_HOTKEY 消息分别被处理一次，主窗、编辑窗、贴图窗均正常创建，NotifyIcon 创建成功，Explorer 存在。
+          OCR 冷识别 1198 ms，热识别 162 ms，中英文和字符坐标自检通过。
+
+          自动验收不等于物理按键测试，也未确认实际任务栏图标显示及真实截图交互，因此仍标记为预发布版。
+
+          验收日志：https://github.com/etthink/snaplite/actions/runs/50147549825
+          EOF
+          gh release create "$TAG" "SnapLite-$TAG-win-x64.zip" "SnapLite-$TAG-win-x64.zip.sha256" --target "$TESTED_SHA" --title "SnapLite 0.3 · 全新重写预览" --notes-file notes.md --prerelease
