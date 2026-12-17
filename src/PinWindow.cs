@@ -20,14 +20,15 @@ namespace SnapLite
         Point mouseStart, locationStart;
         ContextMenuStrip menu;
         readonly bool runOcr;
-        internal PinWindow(Bitmap bmp,bool runOcr=true)
+        internal PinWindow(Bitmap bmp,bool runOcr=true,Point? at=null)
         {
             image=bmp;this.runOcr=runOcr;
             FormBorderStyle=FormBorderStyle.None;TopMost=true;ShowInTaskbar=false;DoubleBuffered=true;KeyPreview=true;
-            StartPosition=FormStartPosition.CenterScreen;
-            var screen=Screen.FromPoint(Cursor.Position).WorkingArea;
+            StartPosition=at.HasValue?FormStartPosition.Manual:FormStartPosition.CenterScreen;
+            var screen=Screen.FromPoint(at??Cursor.Position).WorkingArea;
             zoom=Math.Min(1f,Math.Min((float)(screen.Width-40)/bmp.Width,(float)(screen.Height-40)/bmp.Height));
             ResizeImage();
+            if(at.HasValue)Location=new Point(Math.Max(screen.Left,Math.Min(screen.Right-Width,at.Value.X)),Math.Max(screen.Top,Math.Min(screen.Bottom-Height,at.Value.Y)));
             menu=new ContextMenuStrip();
             menu.Items.Add("复制图片",null,(s,e)=>{try{Clipboard.SetImage(image);}catch(Exception ex){MessageBox.Show(ex.Message);}});
             menu.Items.Add("复制选中文字",null,(s,e)=>CopySelection());
@@ -61,6 +62,17 @@ namespace SnapLite
                     if(result==null)throw new InvalidOperationException(err);return result;}
                 });
                 if(closed||IsDisposed)return;
+                SetItems(items);
+                tip=cells.Count==0?"未识别到文字":"拖选文字 · Alt 拖动贴图";
+                Invalidate();
+                var timer=new System.Windows.Forms.Timer{Interval=1800};timer.Tick+=(s,e)=>{timer.Stop();timer.Dispose();if(!closed){tip="";Invalidate();}};timer.Start();
+            }
+            catch(Exception ex){if(!closed){tip="识别失败："+ex.Message;Invalidate();}Log.Write(ex.ToString());}
+            finally{loading=false;}
+        }
+        void SetItems(List<OcrItem> items)
+        {
+            cells.Clear();anchor=end=-1;
                 allText=OcrTextLayout.JoinLines(items);
                 int row=0;
                 foreach(var line in OcrTextLayout.GroupRows(items))
@@ -83,12 +95,22 @@ namespace SnapLite
                     }
                     row++;
                 }
-                tip=cells.Count==0?"未识别到文字":"拖选文字 · Alt 拖动贴图";
-                Invalidate();
-                var timer=new System.Windows.Forms.Timer{Interval=1800};timer.Tick+=(s,e)=>{timer.Stop();timer.Dispose();if(!closed){tip="";Invalidate();}};timer.Start();
-            }
-            catch(Exception ex){if(!closed){tip="识别失败："+ex.Message;Invalidate();}Log.Write(ex.ToString());}
-            finally{loading=false;}
+
+        }
+        internal bool TestSelectionCopy(List<OcrItem> items,out string copied)
+        {
+            SetItems(items);
+            // Select the first three characters via the same hit-test and drag path.
+            var expected="Snap";
+            int i=cells.FindIndex(c=>c.Text=="S"&&!c.Rect.IsEmpty);
+            if(i<0||i+3>=cells.Count){copied="";return false;}
+            Point Center(Cell c)=>new Point((int)((c.Rect.X+c.Rect.Width/2)*zoom),(int)((c.Rect.Y+c.Rect.Height/2)*zoom));
+            var a=Center(cells[i]);var b=Center(cells[i+3]);
+            OnDown(this,new MouseEventArgs(MouseButtons.Left,1,a.X,a.Y,0));
+            OnMove(this,new MouseEventArgs(MouseButtons.Left,0,b.X,b.Y,0));
+            selecting=false;Capture=false;
+            CopySelection();copied=Clipboard.ContainsText()?Clipboard.GetText():"";
+            return copied==expected;
         }
         int Hit(Point p)
         {
@@ -107,7 +129,7 @@ namespace SnapLite
             if(e.Button!=MouseButtons.Left)return;
             int hit=Hit(e.Location);
             if(hit>=0&&(ModifierKeys&Keys.Alt)==0){anchor=end=hit;selecting=true;Invalidate();}
-            else {moving=true;mouseStart=Cursor.Position;locationStart=Location;}
+            else {if((ModifierKeys&Keys.Alt)==0){anchor=end=-1;Invalidate();}moving=true;mouseStart=Cursor.Position;locationStart=Location;}
             Capture=true;
         }
         void OnMove(object s,MouseEventArgs e)
@@ -120,7 +142,7 @@ namespace SnapLite
         {
             if(e.Button!=MouseButtons.Left)return;
             bool wasSelecting=selecting;selecting=moving=false;Capture=false;
-            if(wasSelecting&&anchor>=0)
+            if(wasSelecting&&anchor>=0&&anchor!=end)
             {
                 var popup=new ContextMenuStrip();
                 popup.Items.Add("复制",null,(a,b)=>CopySelection());popup.Items.Add("全部",null,(a,b)=>CopyAll());popup.Items.Add("关闭",null,(a,b)=>Close());

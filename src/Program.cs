@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -13,28 +13,24 @@ namespace SnapLite
         [STAThread]
         static void Main(string[] args)
         {
+            string report = args.Length == 2 ? args[1] : null;
             try
             {
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
-                if (args.Length == 2 && args[0] == "--ocr-smoke-test")
-                {
-                    Environment.ExitCode = LocalOcr.SmokeTest(args[1]);
-                    return;
-                }
-                if (args.Length == 2 && args[0] == "--ui-smoke-test")
-                {
-                    using (var test = new MainWindow(null, args[1])) Application.Run(test);
-                    return;
-                }
+                if (report != null && args[0] == "--ocr-smoke-test")
+                { Environment.ExitCode = LocalOcr.SmokeTest(report); return; }
+                if (report != null && args[0] == "--ui-smoke-test")
+                { using (var app = new TrayApp(null, report)) Application.Run(app); return; }
+
                 bool first;
                 using (var mutex = new Mutex(true, @"Local\SnapLite_v03", out first))
                 using (var wake = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\SnapLite_v03_Show"))
                 {
                     if (!first) { wake.Set(); return; }
                     Log.Write("Start " + Application.ExecutablePath);
-                    using (var window = new MainWindow(wake, null)) Application.Run(window);
+                    using (var app = new TrayApp(wake, null)) Application.Run(app);
                     mutex.ReleaseMutex();
                 }
             }
@@ -42,22 +38,15 @@ namespace SnapLite
             {
                 Log.Write(ex.ToString());
                 Environment.ExitCode = 1;
-                if (args.Length == 2 && args[0] == "--ui-smoke-test")
-                {
-                    try { File.WriteAllText(args[1], ex.ToString()); } catch { }
-                    return;
-                }
-                MessageBox.Show("轻截启动失败：" + ex.Message + "\n" + Log.PathName, "SnapLite", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                if (report != null) { try { File.WriteAllText(report, ex.ToString()); } catch {} return; }
+                MessageBox.Show("轻截启动失败：" + ex.Message + "\n" + Log.PathName, "轻截", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
     }
 
     static class Log
     {
-        internal static string PathName
-        {
-            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SnapLite", "app-v03.log"); }
-        }
+        internal static string PathName => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SnapLite", "app-v03.log");
         internal static void Write(string text)
         {
             try
@@ -66,279 +55,182 @@ namespace SnapLite
                 if (File.Exists(PathName) && new FileInfo(PathName).Length > 256000) File.Delete(PathName);
                 File.AppendAllText(PathName, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss ") + text + Environment.NewLine);
             }
-            catch { }
+            catch {}
         }
     }
 
     static class Win
     {
-        internal const int WM_HOTKEY = 0x0312;
-        [DllImport("user32.dll", SetLastError = true)]
-        internal static extern bool RegisterHotKey(IntPtr hwnd, int id, uint mods, uint key);
-        [DllImport("user32.dll")] internal static extern bool UnregisterHotKey(IntPtr hwnd, int id);
-        [DllImport("user32.dll")] internal static extern bool PostMessage(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        internal static extern IntPtr FindWindow(string cls, string title);
+        internal const int WM_HOTKEY=0x0312, WM_WAKE=0x8002;
+        [DllImport("user32.dll", SetLastError=true)] internal static extern bool RegisterHotKey(IntPtr h, int id, uint mod, uint vk);
+        [DllImport("user32.dll")] internal static extern bool UnregisterHotKey(IntPtr h, int id);
+        [DllImport("user32.dll")] internal static extern bool PostMessage(IntPtr h,int msg,IntPtr w,IntPtr l);
+        [DllImport("user32.dll", CharSet=CharSet.Unicode)] internal static extern IntPtr FindWindow(string cls,string title);
+        internal delegate bool EnumProc(IntPtr hwnd,IntPtr p);
+        [DllImport("user32.dll")] internal static extern bool EnumWindows(EnumProc callback,IntPtr p);
+        [DllImport("user32.dll")] internal static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll")] internal static extern bool IsIconic(IntPtr h);
+        [DllImport("user32.dll")] internal static extern bool GetWindowRect(IntPtr h,out Rect r);
+        [DllImport("user32.dll")] internal static extern IntPtr GetShellWindow();
+        [DllImport("user32.dll",CharSet=CharSet.Unicode)] internal static extern int GetWindowTextLength(IntPtr h);
+        [StructLayout(LayoutKind.Sequential)] internal struct Rect {internal int L,T,R,B;}
+        [DllImport("dwmapi.dll")] internal static extern int DwmGetWindowAttribute(IntPtr h,int a,out Rect r,int n);
+        [DllImport("dwmapi.dll")] internal static extern int DwmGetWindowAttribute(IntPtr h,int a,out int v,int n);
+        internal static Rectangle[] WindowRects(Rectangle desktop)
+        {
+            var list=new System.Collections.Generic.List<Rectangle>();
+            var shell=GetShellWindow();
+            EnumWindows((h,p)=>{
+                if(h==shell || !IsWindowVisible(h)||IsIconic(h)||GetWindowTextLength(h)==0)return true;
+                try {int cloaked;if(DwmGetWindowAttribute(h,14,out cloaked,4)==0&&cloaked!=0)return true;}catch{}
+                Rect r;
+                try{if(DwmGetWindowAttribute(h,9,out r,16)!=0&&!GetWindowRect(h,out r))return true;}catch{if(!GetWindowRect(h,out r))return true;}
+                var b=Rectangle.Intersect(desktop,Rectangle.FromLTRB(r.L,r.T,r.R,r.B));
+                if(b.Width>16&&b.Height>16){b.Offset(-desktop.X,-desktop.Y);list.Add(b);}
+                return true;
+            },IntPtr.Zero);
+            return list.ToArray();
+        }
     }
 
-    sealed class MainWindow : Form
+    // Stable message-only HWND. It has no visible Form, taskbar button or controller.
+    sealed class HotkeyWindow : NativeWindow, IDisposable
     {
-        readonly EventWaitHandle wake;
-        readonly string testReport;
+        internal event Action<int> Key;
+        internal event Action Wake;
+        internal HotkeyWindow(){CreateHandle(new CreateParams{Caption="SnapLite.Hotkeys",Parent=new IntPtr(-3)});}
+        protected override void WndProc(ref Message m)
+        {
+            if(m.Msg==Win.WM_HOTKEY){Key?.Invoke(m.WParam.ToInt32());return;}
+            if(m.Msg==Win.WM_WAKE){Wake?.Invoke();return;}
+            base.WndProc(ref m);
+        }
+        public void Dispose(){if(Handle!=IntPtr.Zero){Win.UnregisterHotKey(Handle,1);Win.UnregisterHotKey(Handle,2);DestroyHandle();}}
+    }
+
+    sealed class TrayApp : ApplicationContext
+    {
+        readonly HotkeyWindow host;
+        readonly string report;
         RegisteredWaitHandle listener;
         NotifyIcon tray;
-        Icon trayIcon;
-        ContextMenuStrip trayMenu;
-        Label state;
-        ToolStripMenuItem shotItem, pinItem;
-        bool ready, closing;
-        int shotCount, pinCount;
-        Keys shotKey, pinKey;
-        System.Windows.Forms.Timer testTimer;
-
-        internal MainWindow(EventWaitHandle wake, string testReport)
+        Icon icon;
+        ContextMenuStrip menu;
+        Keys shotKey,pinKey;
+        CaptureOverlay overlay;
+        bool closing,capturing;
+        int shotCount,pinCount;
+        System.Windows.Forms.Timer delay,test;
+        internal TrayApp(EventWaitHandle wake,string report)
         {
-            this.wake = wake;
-            this.testReport = testReport;
-            Text = "轻截 SnapLite";
-            StartPosition = FormStartPosition.CenterScreen;
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = false;
-            ClientSize = new Size(380, 145);
-            AutoScaleMode = AutoScaleMode.Dpi;
-            Font = new Font("Microsoft YaHei UI", 9f);
-            BackColor = Color.White;
-            state = new Label { Location = new Point(12, 10), Size = new Size(356, 60), Text = "正在启动…" };
-            Controls.Add(state);
-            AddButton("截图", 12, 76, 82, () => Capture());
-            AddButton("贴图", 102, 76, 82, () => Pin());
-            AddButton("隐藏到托盘", 192, 76, 104, () => HideToTray());
-            AddButton("退出", 304, 76, 64, () => Close());
-            AddButton("恢复托盘", 12, 112, 112, () => { RebuildTray(); UpdateStatus(); });
-            AddButton("查看日志", 132, 112, 112, () => { try { Process.Start("notepad.exe", "\"" + Log.PathName + "\""); } catch (Exception ex) { MessageBox.Show(ex.Message); } });
-            Shown += OnFirstShown;
-        }
-
-        void AddButton(string title, int x, int y, int width, Action action)
-        {
-            var button = new Button { Text = title, Location = new Point(x, y), Size = new Size(width, 29) };
-            button.Click += (s, e) => action();
-            Controls.Add(button);
-        }
-
-        void OnFirstShown(object sender, EventArgs e)
-        {
-            if (ready) return;
-            ready = true;
-            RegisterKeys();
+            this.report=report;
+            host=new HotkeyWindow();
+            host.Key+=id=>{if(id==1)StartCapture();else if(id==2)PinClipboard();};
+            host.Wake+=()=>{if(!closing){RebuildTray();Notify("截图 "+Name(shotKey)+" · 贴图 "+Name(pinKey));}};
+            shotKey=Register(1,Keys.F7,Keys.Control|Keys.Alt|Keys.X,Keys.F1);
+            pinKey=Register(2,Keys.F8,Keys.Control|Keys.Alt|Keys.V,Keys.F3);
             RebuildTray();
-            UpdateStatus();
-            Log.Write("Main window shown; hwnd=" + Handle);
-            if (wake != null)
-                listener = ThreadPool.RegisterWaitForSingleObject(wake, (s, timedOut) =>
-                {
-                    try { BeginInvoke((Action)(() => { if (!closing) { ShowController(); RebuildTray(); UpdateStatus(); } })); }
-                    catch (InvalidOperationException) { }
-                }, null, Timeout.Infinite, false);
-            if (testReport != null) RunMessageTest();
-        }
-
-        protected override void OnHandleCreated(EventArgs e)
-        {
-            base.OnHandleCreated(e);
-            if (ready && !closing) { RegisterKeys(); UpdateStatus(); }
-        }
-
-        protected override void OnHandleDestroyed(EventArgs e)
-        {
-            if (IsHandleCreated) { Win.UnregisterHotKey(Handle, 1); Win.UnregisterHotKey(Handle, 2); }
-            base.OnHandleDestroyed(e);
-        }
-
-        Keys Register(int id, params Keys[] keys)
-        {
-            foreach (Keys key in keys)
+            if(wake!=null)listener=ThreadPool.RegisterWaitForSingleObject(wake,(s,t)=>Win.PostMessage(host.Handle,Win.WM_WAKE,IntPtr.Zero,IntPtr.Zero),null,Timeout.Infinite,false);
+            if(report!=null)
             {
-                uint mods = 0x4000;
-                if ((key & Keys.Control) != 0) mods |= 2;
-                if ((key & Keys.Alt) != 0) mods |= 1;
-                if ((key & Keys.Shift) != 0) mods |= 4;
-                if (Win.RegisterHotKey(Handle, id, mods, (uint)(key & Keys.KeyCode)))
-                {
-                    Log.Write("Hotkey " + id + " = " + KeyName(key));
-                    return key;
-                }
-                Log.Write("Hotkey unavailable " + KeyName(key) + " error=" + Marshal.GetLastWin32Error());
+                Win.PostMessage(host.Handle,Win.WM_HOTKEY,new IntPtr(1),IntPtr.Zero);
+                Win.PostMessage(host.Handle,Win.WM_HOTKEY,new IntPtr(2),IntPtr.Zero);
+                test=new System.Windows.Forms.Timer{Interval=400};test.Tick+=(s,e)=>RunTest();test.Start();
+            }
+        }
+        static string Name(Keys k)=>k==Keys.None?"未注册":new KeysConverter().ConvertToString(k);
+        Keys Register(int id,params Keys[] keys)
+        {
+            foreach(var k in keys)
+            {
+                uint m=0x4000;
+                if((k&Keys.Control)!=0)m|=2;if((k&Keys.Alt)!=0)m|=1;if((k&Keys.Shift)!=0)m|=4;
+                if(Win.RegisterHotKey(host.Handle,id,m,(uint)(k&Keys.KeyCode))){Log.Write("Hotkey "+id+"="+Name(k));return k;}
+                Log.Write("Hotkey unavailable "+Name(k)+" error="+Marshal.GetLastWin32Error());
             }
             return Keys.None;
         }
-
-        void RegisterKeys()
+        void ReleaseTray()
         {
-            Win.UnregisterHotKey(Handle, 1);
-            Win.UnregisterHotKey(Handle, 2);
-            shotKey = Register(1, Keys.F7, Keys.Control | Keys.Alt | Keys.X, Keys.F1);
-            pinKey = Register(2, Keys.F8, Keys.Control | Keys.Alt | Keys.V, Keys.F3);
+            if(tray!=null){tray.Visible=false;tray.Dispose();tray=null;}
+            if(menu!=null){menu.Dispose();menu=null;}
+            if(icon!=null){icon.Dispose();icon=null;}
         }
-
-        static string KeyName(Keys key)
-        {
-            return key == Keys.None ? "未注册" : new KeysConverter().ConvertToString(key);
-        }
-
         void RebuildTray()
         {
             ReleaseTray();
-            try
-            {
-                using (var ico = Icon.ExtractAssociatedIcon(Application.ExecutablePath))
-                    trayIcon = (Icon)(ico ?? SystemIcons.Application).Clone();
-                trayMenu = new ContextMenuStrip();
-                shotItem = new ToolStripMenuItem("截图", null, (s, e) => Capture());
-                pinItem = new ToolStripMenuItem("贴图", null, (s, e) => Pin());
-                trayMenu.Items.AddRange(new ToolStripItem[] { shotItem, pinItem,
-                    new ToolStripMenuItem("运行状态", null, (s, e) => ShowController()),
-                    new ToolStripSeparator(), new ToolStripMenuItem("退出", null, (s, e) => Close()) });
-                tray = new NotifyIcon { Icon = trayIcon, Text = "轻截 SnapLite", ContextMenuStrip = trayMenu, Visible = true };
-                tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) Capture(); };
-                Log.Write("NotifyIcon requested; explorer=" + (Win.FindWindow("Shell_TrayWnd", null) != IntPtr.Zero));
-            }
-            catch (Exception ex) { ReleaseTray(); Log.Write("Tray: " + ex); }
+            using(var original=Icon.ExtractAssociatedIcon(Application.ExecutablePath))icon=(Icon)(original??SystemIcons.Application).Clone();
+            menu=new ContextMenuStrip();
+            menu.Items.Add("截图  "+Name(shotKey),null,(s,e)=>StartCapture());
+            menu.Items.Add("贴图  "+Name(pinKey),null,(s,e)=>PinClipboard());
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("退出",null,(s,e)=>ExitThread());
+            tray=new NotifyIcon{Icon=icon,Text="轻截 | "+Name(shotKey)+" 截图 | "+Name(pinKey)+" 贴图",ContextMenuStrip=menu,Visible=true};
+            tray.MouseClick+=(s,e)=>{if(e.Button==MouseButtons.Left)StartCapture();};
+            Log.Write("NotifyIcon requested");
         }
-
-        void ReleaseTray()
+        void Notify(string text){if(tray!=null)tray.ShowBalloonTip(1500,"轻截",text,ToolTipIcon.None);}
+        void StartCapture()
         {
-            if (tray != null) { tray.Visible = false; tray.Dispose(); tray = null; }
-            if (trayMenu != null) { trayMenu.Dispose(); trayMenu = null; }
-            if (trayIcon != null) { trayIcon.Dispose(); trayIcon = null; }
-        }
-
-        void UpdateStatus()
-        {
-            string a = KeyName(shotKey), b = KeyName(pinKey);
-            state.Text = "截图：" + a + "    贴图：" + b + "\n" +
-                (tray != null ? "托盘已请求显示；若未看到，请检查 ^ 区域。" : "托盘初始化失败，请使用本窗口。") +
-                "\n贴图前先复制图片；关闭窗口即退出。";
-            if (tray != null)
-            {
-                tray.Text = "轻截 | 截图 " + a + " | 贴图 " + b;
-                shotItem.Text = "截图  " + a;
-                pinItem.Text = "贴图  " + b;
-            }
-        }
-
-        void HideToTray()
-        {
-            if (tray == null) { MessageBox.Show(this, "托盘不可用，请保留窗口。"); return; }
-            Hide();
-        }
-
-        void ShowController() { Show(); WindowState = FormWindowState.Normal; Activate(); }
-
-        bool capturing;
-        void Capture()
-        {
-            if (testReport != null) { shotCount++; return; }
-            if (capturing || closing) return;
-            capturing = true;
-            bool wasVisible = Visible;
-            Hide();
-            // Delay allows the controller and tray menu to leave the desktop.
-            var timer = new System.Windows.Forms.Timer { Interval = 120 };
-            timer.Tick += (s, e) =>
-            {
-                timer.Stop(); timer.Dispose();
-                bool opened = false;
+            if(report!=null){shotCount++;return;}
+            if(closing||capturing)return;
+            capturing=true;
+            delay=new System.Windows.Forms.Timer{Interval=100};
+            delay.Tick+=(s,e)=>{
+                delay.Stop();delay.Dispose();delay=null;
+                Bitmap bmp=null;
                 try
                 {
-                    var area = SystemInformation.VirtualScreen;
-                    using (var desktop = new Bitmap(area.Width, area.Height))
-                    {
-                        using (var g = Graphics.FromImage(desktop)) g.CopyFromScreen(area.Location, Point.Empty, area.Size);
-                        using (var selector = new RegionSelector(desktop, area))
-                        {
-                            if (selector.ShowDialog() == DialogResult.OK)
-                            {
-                                var image = desktop.Clone(selector.Selection, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-                                var editor = new EditorWindow(image);
-                                editor.FormClosed += (sender, args) => { if (wasVisible && !closing && !Visible) ShowController(); };
-                                editor.Show();
-                                opened = true;
-                            }
-                        }
-                    }
+                    var bounds=SystemInformation.VirtualScreen;
+                    var windows=Win.WindowRects(bounds);
+                    bmp=new Bitmap(bounds.Width,bounds.Height,System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                    using(var g=Graphics.FromImage(bmp))g.CopyFromScreen(bounds.Location,Point.Empty,bounds.Size);
+                    overlay=new CaptureOverlay(bmp,bounds,windows);
+                    bmp=null;
+                    overlay.FormClosed+=(a,b)=>{overlay=null;capturing=false;};
+                    overlay.Show();overlay.Activate();
                 }
-                catch (Exception ex) { Log.Write(ex.ToString()); MessageBox.Show("截图失败：" + ex.Message, "轻截"); }
-                finally { capturing = false; if (wasVisible && !closing && !opened) ShowController(); }
+                catch(Exception ex){bmp?.Dispose();if(overlay!=null){overlay.Dispose();overlay=null;}capturing=false;Log.Write(ex.ToString());Notify("截图失败："+ex.Message);}
             };
-            timer.Start();
+            delay.Start();
         }
-
-        void Pin()
+        void PinClipboard()
         {
-            if (testReport != null) { pinCount++; return; }
+            if(report!=null){pinCount++;return;}
             try
             {
-                if (!Clipboard.ContainsImage()) { MessageBox.Show("请先复制一张图片，再按 " + KeyName(pinKey), "轻截"); return; }
-                using (var image = Clipboard.GetImage()) if (image != null) new PinWindow(new Bitmap(image)).Show();
+                if(!Clipboard.ContainsImage()){Notify("请先复制图片");return;}
+                using(var bmp=Clipboard.GetImage())if(bmp!=null)new PinWindow(new Bitmap(bmp)).Show();
             }
-            catch (Exception ex) { Log.Write(ex.ToString()); MessageBox.Show("贴图失败：" + ex.Message); }
+            catch(Exception ex){Log.Write(ex.ToString());Notify("贴图失败："+ex.Message);}
         }
-
-        protected override void WndProc(ref Message m)
+        void RunTest()
         {
-            if (m.Msg == Win.WM_HOTKEY && ready && !closing)
+            test.Stop();
+            try
             {
-                if (m.WParam.ToInt32() == 1) Capture();
-                else if (m.WParam.ToInt32() == 2) Pin();
-                return;
+                bool noMain=Application.OpenForms.Count==0;
+                string detail;
+                bool flow=CaptureOverlay.SmokeTest(out detail);
+                bool ok=noMain&&shotKey!=Keys.None&&pinKey!=Keys.None&&shotCount==1&&pinCount==1&&tray!=null&&flow;
+                File.WriteAllText(report,"no_main_window="+noMain+"\nshot_key="+Name(shotKey)+"\npin_key="+Name(pinKey)+
+                    "\nwm_hotkey_shot="+shotCount+"\nwm_hotkey_pin="+pinCount+"\nnotifyicon_created="+(tray!=null)+"\n"+detail+"\npass="+ok);
+                Environment.ExitCode=ok?0:2;
             }
-            base.WndProc(ref m);
+            catch(Exception ex){File.WriteAllText(report,ex.ToString());Environment.ExitCode=2;}
+            ExitThread();
         }
-
-        void RunMessageTest()
+        protected override void ExitThreadCore()
         {
-            Win.PostMessage(Handle, Win.WM_HOTKEY, new IntPtr(1), IntPtr.Zero);
-            Win.PostMessage(Handle, Win.WM_HOTKEY, new IntPtr(2), IntPtr.Zero);
-            testTimer = new System.Windows.Forms.Timer { Interval = 500 };
-            testTimer.Tick += (s, e) =>
-            {
-                testTimer.Stop();
-                try
-                {
-                    bool windowsOk;
-                    using (var editor = new EditorWindow(new Bitmap(100, 70)))
-                    using (var pin = new PinWindow(new Bitmap(100, 70), false))
-                    {
-                        editor.Show(); pin.Show();
-                        windowsOk = editor.Visible && pin.Visible;
-                    }
-                    bool ok = Visible && shotKey != Keys.None && pinKey != Keys.None && shotCount == 1 && pinCount == 1 && windowsOk && tray != null;
-                    File.WriteAllText(testReport, "main_visible=" + Visible + "\nshot_key=" + KeyName(shotKey) +
-                        "\npin_key=" + KeyName(pinKey) + "\nwm_hotkey_shot=" + shotCount + "\nwm_hotkey_pin=" + pinCount +
-                        "\nnotifyicon_created=" + (tray != null) + "\neditor_pin_windows=" + windowsOk + "\nexplorer_present=" +
-                        (Win.FindWindow("Shell_TrayWnd", null) != IntPtr.Zero) + "\npass=" + ok);
-                    Environment.ExitCode = ok ? 0 : 2;
-                }
-                catch (Exception ex) { File.WriteAllText(testReport, ex.ToString()); Environment.ExitCode = 2; }
-                Close();
-            };
-            testTimer.Start();
-        }
-
-        protected override void OnFormClosing(FormClosingEventArgs e)
-        {
-            closing = true;
-            if (listener != null) { listener.Unregister(null); listener = null; }
-            if (testTimer != null) { testTimer.Stop(); testTimer.Dispose(); }
-            ReleaseTray();
-            foreach (Form form in new System.Collections.Generic.List<Form>(GetOtherForms())) form.Close();
-            base.OnFormClosing(e);
-        }
-
-        System.Collections.Generic.IEnumerable<Form> GetOtherForms()
-        {
-            foreach (Form form in Application.OpenForms) if (form != this) yield return form;
+            if(closing)return;closing=true;
+            listener?.Unregister(null);
+            if(delay!=null){delay.Stop();delay.Dispose();delay=null;}
+            if(test!=null){test.Stop();test.Dispose();test=null;}
+            var forms=new System.Collections.Generic.List<Form>();
+            foreach(Form f in Application.OpenForms)forms.Add(f);
+            foreach(var f in forms)f.Close();
+            ReleaseTray();host.Dispose();
+            base.ExitThreadCore();
         }
     }
 }
