@@ -300,34 +300,48 @@ namespace SnapLite
                 TextRenderer.DrawText(e.Graphics,"复制",Font,copyBar,Color.FromArgb(39,103,215),TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter|TextFormatFlags.NoPadding);
             }
         }
-        internal static bool TestImageMenu()
+        internal static bool TestImageMenu(out string detail)
         {
+            var checks=new List<string>();
+            bool ok=true;
+            void Check(string name,bool pass){checks.Add(name+"="+pass);ok&=pass;}
             using(var raw=new Bitmap(1000,700))
             {
                 using(var g=Graphics.FromImage(raw))g.Clear(Color.White);
-                // Exercise the actual pin constructor and its right-click menu.
                 using(var pin=new PinWindow(new Bitmap(raw),false))
                 {
                     pin.Show();
-                    bool ok=ExportSignature.HasSignature(pin.image)&&!ExportSignature.Apply(pin.image);
+                    Check("pin_signature",ExportSignature.HasSignature(pin.image));
+                    Check("pin_idempotent",!ExportSignature.Apply(pin.image));
                     foreach(float scale in new[]{1f,1.25f,1.5f,2f,2.5f})
                     {
                         pin.ConfigureMenu(scale);
+                        bool icons=true;
                         foreach(var item in new[]{pin.copyImageItem,pin.saveItem,pin.copySelectedItem,pin.copyAllItem,pin.closeItem})
-                            ok=ok&&item.Image!=null&&item.Image.Width==UiStyle.Px(18,scale);
+                            icons&=item.Image!=null&&item.Image.Width==UiStyle.Px(18,scale);
+                        Check("menu_icons_"+scale,icons);
                     }
                     for(int i=0;i<3;i++)
                     {
+                        // Show and close using the same menu instance. Check state immediately
+                        // after Show (other active windows can dismiss a menu while pumping).
+                        pin.Activate();
                         pin.menu.Show(pin,new Point(8,8));
-                        Application.DoEvents();
-                        ok=ok&&pin.menu.Visible&&pin.saveItem.Available&&!pin.copySelectedItem.Enabled;
+                        Check("menu_open_"+i,pin.menu.Visible);
+                        Check("menu_items_"+i,pin.saveItem.Available&&!pin.copySelectedItem.Enabled);
                         pin.copyImageItem.PerformClick();
                         pin.menu.Close();
                         Application.DoEvents();
                         using(var copied=Clipboard.GetImage())
                         {
-                            if(copied==null)return false;
-                            using(var bitmap=new Bitmap(copied))ok=ok&&ExportSignature.HasSignature(bitmap)&&!ExportSignature.Apply(bitmap);
+                            Check("clipboard_exists_"+i,copied!=null);
+                            if(copied!=null)
+                                using(var bitmap=new Bitmap(copied))
+                                {
+                                    Check("clipboard_dimensions_"+i,bitmap.Size==raw.Size);
+                                    Check("clipboard_signature_"+i,ExportSignature.HasSignature(bitmap));
+                                    Check("clipboard_idempotent_"+i,!ExportSignature.Apply(bitmap));
+                                }
                         }
                     }
                     string path=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"SnapLite-pin-"+Guid.NewGuid().ToString("N")+".png");
@@ -335,12 +349,18 @@ namespace SnapLite
                     {
                         ExportSignature.Save(pin.image,path);
                         using(var saved=(Bitmap)Image.FromFile(path))
-                            ok=ok&&saved.Size==raw.Size&&ExportSignature.HasSignature(saved)&&!ExportSignature.Apply(saved);
+                        {
+                            Check("saved_dimensions",saved.Size==raw.Size);
+                            Check("saved_signature",ExportSignature.HasSignature(saved));
+                            Check("saved_idempotent",!ExportSignature.Apply(saved));
+                        }
                     }
                     finally{if(System.IO.File.Exists(path))System.IO.File.Delete(path);}
-                    return ok&&!ExportSignature.HasSignature(raw);
+                    Check("raw_unmodified",!ExportSignature.HasSignature(raw));
                 }
             }
+            detail=string.Join("\n",checks);
+            return ok;
         }
         protected override void Dispose(bool disposing)
         {

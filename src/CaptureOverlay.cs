@@ -382,8 +382,8 @@ namespace SnapLite
                         pin.Show();bool copied=pin.TestSelectionCopy(items,out string actual);
                         detail="overlay_retained="+selected+"\ncrop_width="+crop.Width+"\npin_visible="+pin.Visible+"\nselected_text="+actual+"\nclipboard_selection="+copied+"\nselection_repeated=True\ndpi_icon_scaling="+dpiOk;
                         bool exportOk=ExportSignature.SmokeTest();
-                        bool menuOk=PinWindow.TestImageMenu();
-                        detail+="\nexport_signature_and_formats="+exportOk+"\npin_menu_and_image_output="+menuOk;
+                        bool menuOk=PinWindow.TestImageMenu(out string menuDetails);
+                        detail+="\nexport_signature_and_formats="+exportOk+"\npin_menu_and_image_output="+menuOk+"\n"+menuDetails;
                         return selected&&pin.Visible&&copied&&dpiOk&&exportOk&&menuOk;
                     }
                 }
