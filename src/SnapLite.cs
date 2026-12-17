@@ -82,8 +82,13 @@ namespace SnapLite
         static Mutex instanceLock;
 
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
+            if (args.Length == 2 && args[0] == "--ocr-smoke-test")
+            {
+                Environment.ExitCode = LocalOcr.SmokeTest(args[1]);
+                return;
+            }
             bool isFirst;
             instanceLock = new Mutex(true, MutexName, out isFirst);
             if (!isFirst)
@@ -185,7 +190,7 @@ namespace SnapLite
             };
             trayTimer.Start();
 
-            // OCR 不常驻。空闲时回收已关闭窗体的 GDI/位图，并把工作集还给系统。
+            // OCR 按需加载，空闲释放。空闲时回收已关闭窗体的 GDI/位图，并把工作集还给系统。
             memoryTimer = new System.Windows.Forms.Timer();
             memoryTimer.Interval = 2500;
             memoryTimer.Tick += delegate
@@ -2040,7 +2045,8 @@ namespace SnapLite
                         c.Flat = flat++;
                         float cx = b.X + cw * i;
                         float cwid = (i == t.Length - 1) ? (b.Right - cx) : cw;
-                        c.Rect = new RectangleF(cx, b.Y, cwid, b.Height);
+                        c.Rect = it.CharacterBounds != null && it.CharacterBounds.Length == t.Length
+                            ? it.CharacterBounds[i] : new RectangleF(cx, b.Y, cwid, b.Height);
                         c.Ch = t.Substring(i, 1);
                         c.WordStart = (i == 0);
                         cur.Add(c);
