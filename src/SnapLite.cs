@@ -31,6 +31,7 @@ namespace SnapLite
         [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out RECT r, int size);
         [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
         [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+        [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
         [StructLayout(LayoutKind.Sequential)]
@@ -56,9 +57,22 @@ namespace SnapLite
     {
         public static float Scale = 1f;
 
+        // 单实例保护：同一路径重复启动时只保留一个进程，第二次启动改为唤醒并提示
+        const string MutexName = "Local\\SnapLite_SingleInstance";
+        internal const string HintEventName = "Local\\SnapLite_ShowHint";
+        static Mutex instanceLock;
+
         [STAThread]
         static void Main()
         {
+            bool isFirst;
+            instanceLock = new Mutex(true, MutexName, out isFirst);
+            if (!isFirst)
+            {
+                SignalFirstInstance();
+                return;
+            }
+
             try { Native.SetProcessDpiAwarenessContext(new IntPtr(-4)); }
             catch { try { Native.SetProcessDPIAware(); } catch { } }
 
@@ -79,6 +93,23 @@ namespace SnapLite
         {
             ThreadPool.QueueUserWorkItem(delegate { try { Thread.Sleep(10000); LocalOcr.EnsureRunning(); } catch { } });
         }
+
+        // 已有实例在跑：通知它弹一个托盘提示，然后自己退出
+        static void SignalFirstInstance()
+        {
+            try
+            {
+                using (var ev = EventWaitHandle.OpenExisting(HintEventName))
+                {
+                    ev.Set();
+                }
+            }
+            catch
+            {
+                MessageBox.Show("轻截图已经在运行了，图标在任务栏右下角的托盘里（可能折叠在 ^ 中）。",
+                    "轻截图", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+        }
     }
 
     class App : ApplicationContext
@@ -96,10 +127,43 @@ namespace SnapLite
         {
             host = new HostForm();
             IntPtr h = host.Handle;
+            // 让宿主窗口真正可见（在屏幕外、透明、无任务栏），否则托盘右键菜单会被系统立刻关闭
+            try { host.Show(); host.Visible = true; } catch { }
             shotKey = Register(h, 1, ShotCands);
             pinKey = Register(h, 2, PinCands);
             host.Hotkey += OnHotkey;
             BuildTray();
+            StartHintListener();
+        }
+
+        // 监听“重复启动”信号：第二次双击 exe 时不再起新进程，只在这里给个提醒
+        void StartHintListener()
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    using (var ev = new EventWaitHandle(false, EventResetMode.AutoReset, Program.HintEventName))
+                    {
+                        while (true)
+                        {
+                            ev.WaitOne();
+                            try
+                            {
+                                if (host != null && host.IsHandleCreated)
+                                {
+                                    host.BeginInvoke((MethodInvoker)delegate
+                                    {
+                                        Notify("轻截图已经在运行", "托盘里已经有了（可能折叠在 ^ 中），F1 截图 / F3 贴图");
+                                    });
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                catch { }
+            });
         }
 
         static string Register(IntPtr h, int id, string[] cands)
@@ -153,6 +217,42 @@ namespace SnapLite
             return Icon.FromHandle(bmp.GetHicon());
         }
 
+        static DateTime _lastTrayClick = DateTime.MinValue;
+
+        /// <summary>退出：注销热键、释放托盘与识别引擎，然后彻底结束进程（不留后台）</summary>
+        void ExitApp()
+        {
+            try
+            {
+                Tray.Visible = false;
+                Tray.ContextMenuStrip = null;
+                Tray.Dispose();
+            }
+            catch { }
+
+            try
+            {
+                Native.UnregisterHotKey(host.Handle, 1);
+                Native.UnregisterHotKey(host.Handle, 2);
+            }
+            catch { }
+
+            try
+            {
+                var t = new Thread(delegate()
+                {
+                    try { LocalOcr.Shutdown(); } catch { }
+                    try { LocalOcr.KillServer(); } catch { }
+                });
+                t.IsBackground = true;
+                t.Start();
+                t.Join(2000);
+            }
+            catch { }
+
+            Environment.Exit(0);
+        }
+
         void BuildTray()
         {
             Tray = new NotifyIcon();
@@ -193,20 +293,24 @@ namespace SnapLite
 
             menu.Items.Add(new ToolStripSeparator());
 
-            var miExit = new ToolStripMenuItem("退出");
-            miExit.Click += delegate
-            {
-                Tray.Visible = false;
-                Tray.Dispose();
-                Native.UnregisterHotKey(host.Handle, 1);
-                Native.UnregisterHotKey(host.Handle, 2);
-                ThreadPool.QueueUserWorkItem(delegate { LocalOcr.Shutdown(); Thread.Sleep(300); });
-                ExitThread();
-            };
+            var miExit = new ToolStripMenuItem("退出并结束进程");
+            miExit.Click += delegate { ExitApp(); };
             menu.Items.Add(miExit);
 
+            // 左键单击图标 = 截图（不用双击）；右键 = 原生弹出菜单
             Tray.ContextMenuStrip = menu;
-            Tray.DoubleClick += delegate { DoShot(); };
+            Tray.MouseUp += delegate(object s, MouseEventArgs e)
+            {
+                try
+                {
+                    if (e.Button != MouseButtons.Left) return;
+                    // 双击会被系统拆成两次单击，用时间闸挡掉第二次
+                    if ((DateTime.Now - _lastTrayClick).TotalMilliseconds < 450) return;
+                    _lastTrayClick = DateTime.Now;
+                    DoShot();
+                }
+                catch { }
+            };
             Tray.BalloonTipClicked += delegate { };
 
             Tray.Text = ("轻截 · 截图 " + shotKey + " · 贴图 " + pinKey);
@@ -316,15 +420,11 @@ namespace SnapLite
         {
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
-            WindowState = FormWindowState.Minimized;
+            WindowState = FormWindowState.Normal;
             Opacity = 0;
             Size = new Size(1, 1);
+            StartPosition = FormStartPosition.Manual;
             Location = new Point(-4000, -4000);
-        }
-
-        protected override void SetVisibleCore(bool value)
-        {
-            base.SetVisibleCore(false);
         }
 
         protected override void WndProc(ref Message m)

@@ -209,5 +209,37 @@ namespace SnapLite
             }
             catch { return false; }
         }
+
+        /// <summary>兜底：优雅关闭没生效时，结束监听本端口的 OcrEngine 自带 pythonw 进程</summary>
+        public static void KillServer()
+        {
+            try
+            {
+                if (!Ping(600)) return;
+
+                bool listening = false;
+                foreach (var ep in System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners())
+                {
+                    if (ep.Port == Port) { listening = true; break; }
+                }
+                if (!listening) return;
+
+                foreach (var p in Process.GetProcessesByName("pythonw"))
+                {
+                    try
+                    {
+                        if (p.MainModule != null &&
+                            p.MainModule.FileName.IndexOf("OcrEngine", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            p.Kill();
+                            p.WaitForExit(1000);
+                        }
+                    }
+                    catch { }
+                }
+                _up = false;
+            }
+            catch { }
+        }
     }
 }
