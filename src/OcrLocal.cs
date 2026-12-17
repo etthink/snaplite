@@ -5,9 +5,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
-using System.IO.Compression;
 using System.Net;
-using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -27,109 +25,22 @@ namespace SnapLite
     static class LocalOcr
     {
         public const int Port = 57321;
-        const string BundleResourceName = "SnapLite.OcrRuntime";
-        const string BundleRevision = "1";
-        const string ReadyMarker = ".ready";
 
         static readonly object _lock = new object();
-        static readonly object _extractLock = new object();
         static DateTime _lastTry = DateTime.MinValue;
         static bool _up;
         static volatile bool _releasedByUser;
-        static string _root;
         static int _launchedPid;
 
         static string BaseUrl { get { return "http://127.0.0.1:" + Port; } }
 
-        static bool HasEmbeddedRuntime()
-        {
-            try
-            {
-                foreach (var n in typeof(LocalOcr).Assembly.GetManifestResourceNames())
-                    if (n == BundleResourceName) return true;
-            }
-            catch { }
-            return false;
-        }
-
-        // 源码版使用项目目录下的 ocr；单文件版使用内嵌运行时，首次识别时解压到本地应用数据目录。
+        // 项目目录内自带离线运行时：<exe 所在目录>\ocr\python\pythonw.exe。
         static string RuntimeRootPath()
         {
-            if (HasEmbeddedRuntime())
-            {
-                string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-                return Path.Combine(Path.Combine(local, "SnapLite"), "ocr-runtime-" + BundleRevision);
-            }
             string exe = "";
             try { exe = typeof(LocalOcr).Assembly.Location; } catch { }
             string dir = string.IsNullOrEmpty(exe) ? AppDomain.CurrentDomain.BaseDirectory : Path.GetDirectoryName(exe);
             return Path.Combine(dir, "ocr");
-        }
-
-        static string EnsureRuntimeRoot()
-        {
-            if (_root != null && Directory.Exists(_root)) return _root;
-            string root = RuntimeRootPath();
-            if (!HasEmbeddedRuntime())
-            {
-                _root = root;
-                return root;
-            }
-
-            lock (_extractLock)
-            {
-                if (_root != null && Directory.Exists(_root)) return _root;
-                string ready = Path.Combine(root, ReadyMarker);
-                if (File.Exists(ready) && File.ReadAllText(ready).Trim() == BundleRevision
-                    && File.Exists(Path.Combine(root, "server.py"))
-                    && File.Exists(Path.Combine(root, @"python\pythonw.exe")))
-                {
-                    _root = root;
-                    return root;
-                }
-
-                string parent = Path.GetDirectoryName(root);
-                Directory.CreateDirectory(parent);
-                string temp = root + ".tmp-" + Process.GetCurrentProcess().Id + "-" + Guid.NewGuid().ToString("N");
-                Directory.CreateDirectory(temp);
-                try
-                {
-                    using (var stream = typeof(LocalOcr).Assembly.GetManifestResourceStream(BundleResourceName))
-                    {
-                        if (stream == null) throw new InvalidDataException("缺少内嵌 OCR 运行时");
-                        using (var archive = new ZipArchive(stream, ZipArchiveMode.Read))
-                        {
-                            string tempPrefix = Path.GetFullPath(temp) + Path.DirectorySeparatorChar;
-                            foreach (var entry in archive.Entries)
-                            {
-                                string relative = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
-                                string full = Path.GetFullPath(Path.Combine(temp, relative));
-                                if (!full.StartsWith(tempPrefix, StringComparison.OrdinalIgnoreCase))
-                                    throw new InvalidDataException("OCR 运行时压缩包路径无效");
-                                if (entry.Name.Length == 0)
-                                {
-                                    Directory.CreateDirectory(full);
-                                    continue;
-                                }
-                                Directory.CreateDirectory(Path.GetDirectoryName(full));
-                                using (var input = entry.Open())
-                                using (var output = File.Create(full))
-                                    input.CopyTo(output, 1024 * 1024);
-                            }
-                        }
-                    }
-                    File.WriteAllText(Path.Combine(temp, ReadyMarker), BundleRevision);
-                    if (Directory.Exists(root)) Directory.Delete(root, true);
-                    Directory.Move(temp, root);
-                    _root = root;
-                    return root;
-                }
-                catch
-                {
-                    try { if (Directory.Exists(temp)) Directory.Delete(temp, true); } catch { }
-                    throw;
-                }
-            }
         }
 
         static string Get(string url, int timeoutMs)
@@ -174,7 +85,7 @@ namespace SnapLite
 
         static bool StartServerProcess()
         {
-            string root = EnsureRuntimeRoot();
+            string root = RuntimeRootPath();
             string pyw = Path.Combine(root, @"python\pythonw.exe");
             string script = Path.Combine(root, "server.py");
             if (!File.Exists(pyw) || !File.Exists(script)) return false;

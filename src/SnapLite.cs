@@ -32,10 +32,23 @@ namespace SnapLite
         [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
         [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
         [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr hIcon);
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
         [StructLayout(LayoutKind.Sequential)]
         public struct RECT { public int Left, Top, Right, Bottom; }
+
+        public static GraphicsPath RoundRect(RectangleF r, float radius)
+        {
+            var p = new GraphicsPath();
+            float d = Math.Max(0.1f, Math.Min(radius * 2f, Math.Min(r.Width, r.Height)));
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
 
         public static Rectangle VirtualScreen
         {
@@ -115,6 +128,7 @@ namespace SnapLite
     class App : ApplicationContext
     {
         public static NotifyIcon Tray;
+        static Icon trayIcon;
         readonly HostForm host;
         string shotKey = "未注册", pinKey = "未注册";
 
@@ -198,23 +212,30 @@ namespace SnapLite
 
         static Icon BuildIcon()
         {
-            var bmp = new Bitmap(32, 32);
-            using (var g = Graphics.FromImage(bmp))
+            using (var bmp = new Bitmap(32, 32))
             {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.Clear(Color.Transparent);
-                using (var b = new SolidBrush(Color.FromArgb(0x2B, 0x6C, 0xF0)))
-                    g.FillEllipse(b, 0, 0, 31, 31);
-                using (var p = new Pen(Color.White, 2.4f))
+                using (var g = Graphics.FromImage(bmp))
                 {
-                    p.LineJoin = LineJoin.Round;
-                    g.DrawRectangle(p, 8, 11, 16, 12);
-                    g.DrawLine(p, 8, 7, 13, 7);
-                    g.DrawLine(p, 13, 7, 15, 11);
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.Clear(Color.Transparent);
+                    using (var b = new SolidBrush(Color.FromArgb(0x2B, 0x6C, 0xF0)))
+                        g.FillEllipse(b, 0, 0, 31, 31);
+                    using (var p = new Pen(Color.White, 2.4f))
+                    {
+                        p.LineJoin = LineJoin.Round;
+                        g.DrawRectangle(p, 8, 11, 16, 12);
+                        g.DrawLine(p, 8, 7, 13, 7);
+                        g.DrawLine(p, 13, 7, 15, 11);
+                    }
+                    using (var b2 = new SolidBrush(Color.White)) g.FillEllipse(b2, 13, 14, 6, 6);
                 }
-                using (var b2 = new SolidBrush(Color.White)) g.FillEllipse(b2, 13, 14, 6, 6);
+                IntPtr h = bmp.GetHicon();
+                try
+                {
+                    using (var temp = Icon.FromHandle(h)) return (Icon)temp.Clone();
+                }
+                finally { Native.DestroyIcon(h); }
             }
-            return Icon.FromHandle(bmp.GetHicon());
         }
 
         static DateTime _lastTrayClick = DateTime.MinValue;
@@ -227,6 +248,7 @@ namespace SnapLite
                 Tray.Visible = false;
                 Tray.ContextMenuStrip = null;
                 Tray.Dispose();
+                if (trayIcon != null) { trayIcon.Dispose(); trayIcon = null; }
             }
             catch { }
 
@@ -255,9 +277,9 @@ namespace SnapLite
         void BuildTray()
         {
             Tray = new NotifyIcon();
-            Tray.Icon = BuildIcon();
+            trayIcon = BuildIcon();
+            Tray.Icon = trayIcon;
             Tray.Text = "轻截 SnapLite";
-            Tray.Visible = true;
 
             var menu = new ContextMenuStrip();
             menu.Font = new Font("Microsoft YaHei UI", 9f);
@@ -315,6 +337,7 @@ namespace SnapLite
 
             Tray.Text = ("轻截 · 截图 " + shotKey + " · 贴图 " + pinKey);
             if (Tray.Text.Length > 62) Tray.Text = "轻截 SnapLite";
+            Tray.Visible = true;
 
             if (shotKey == "未注册" || pinKey == "未注册")
             {
@@ -477,7 +500,8 @@ namespace SnapLite
         class BarItem
         {
             public int W;
-            public string Text;
+            public string Icon;
+            public string Tip;
             public ToolMode Tool = ToolMode.None;
             public Color Swatch = Color.Empty;
             public Action Act;
@@ -987,89 +1011,80 @@ namespace SnapLite
 
         #region 工具栏
 
-        void AddTool(ToolMode m, string text, int w)
-        {
-            BarItem it = new BarItem();
-            it.Tool = m;
-            it.Text = text;
-            it.W = w;
-            barItems.Add(it);
-        }
+        readonly List<BarItem> paletteItems = new List<BarItem>();
+        Rectangle paletteRect = Rectangle.Empty;
+        bool paletteOpen;
+        static readonly Color[] PaletteColors = new Color[] {
+            Color.FromArgb(0xE8, 0x3B, 0x3B), Color.FromArgb(0xF2, 0xA9, 0x1B),
+            Color.FromArgb(0x2E, 0xC1, 0x4E), Color.FromArgb(0x2B, 0x6C, 0xF0),
+            Color.White, Color.Black
+        };
 
-        void AddAction(string text, int w, Action act)
+        void AddButton(string icon, string tip, int w, ToolMode m, Action act)
         {
             BarItem it = new BarItem();
-            it.Text = text;
+            it.Icon = icon;
+            it.Tip = tip;
             it.W = w;
+            it.Tool = m;
             it.Act = act;
             barItems.Add(it);
         }
 
-        void AddSwatch(Color c)
-        {
-            BarItem it = new BarItem();
-            it.Swatch = c;
-            it.W = 24;
-            barItems.Add(it);
-        }
-
-        static readonly int[] BarBreaks = new int[] { 8, 99 };
-
         void BuildBar()
         {
             barItems.Clear();
-            AddTool(ToolMode.Rect, "矩形", 50);
-            AddTool(ToolMode.Ellipse, "椭圆", 50);
-            AddTool(ToolMode.Arrow, "箭头", 50);
-            AddTool(ToolMode.Pen, "画笔", 50);
-            AddTool(ToolMode.Highlight, "荧光", 50);
-            AddTool(ToolMode.Mosaic, "马赛克", 64);
-            AddTool(ToolMode.Text, "文字", 50);
-            AddAction("撤销", 50, delegate { Undo(); });
-
-            AddSwatch(Color.FromArgb(0xE8, 0x3B, 0x3B));
-            AddSwatch(Color.FromArgb(0xF2, 0xA9, 0x1B));
-            AddSwatch(Color.FromArgb(0x2E, 0xC1, 0x4E));
-            AddSwatch(Color.FromArgb(0x2B, 0x6C, 0xF0));
-            AddSwatch(Color.White);
-            AddSwatch(Color.Black);
-            AddAction("保存", 50, delegate { DoSave(); });
-            AddAction("复制", 50, delegate { DoCopy(); });
-            AddAction("贴图", 50, delegate { DoPin(); });
-            AddAction("取消", 50, delegate { Close(); });
-
+            paletteItems.Clear();
+            paletteOpen = false;
+            paletteRect = Rectangle.Empty;
+            AddButton("rect", "矩形", 32, ToolMode.Rect, null);
+            AddButton("ellipse", "椭圆", 32, ToolMode.Ellipse, null);
+            AddButton("arrow", "箭头", 32, ToolMode.Arrow, null);
+            AddButton("pen", "画笔", 32, ToolMode.Pen, null);
+            AddButton("highlight", "荧光笔", 32, ToolMode.Highlight, null);
+            AddButton("mosaic", "马赛克", 32, ToolMode.Mosaic, null);
+            AddButton("text", "文字", 32, ToolMode.Text, null);
+            AddButton("undo", "撤销", 32, ToolMode.None, delegate { Undo(); });
+            AddButton("color", "颜色", 36, ToolMode.None, delegate
+            {
+                paletteOpen = !paletteOpen;
+                hoverIndex = -1;
+                LayoutPalette();
+                Invalidate();
+            });
+            AddButton("save", "保存", 32, ToolMode.None, delegate { DoSave(); });
+            AddButton("copy", "复制", 32, ToolMode.None, delegate { DoCopy(); });
+            AddButton("pin", "贴图", 32, ToolMode.None, delegate { DoPin(); });
+            AddButton("cancel", "取消", 32, ToolMode.None, delegate { Close(); });
+            foreach (var c in PaletteColors)
+            {
+                BarItem sw = new BarItem();
+                sw.Swatch = c;
+                paletteItems.Add(sw);
+            }
             LayoutBar();
             SetTool(ToolMode.Rect);
         }
 
         void LayoutBar()
         {
-            int pad = (int)(5 * s);
-            int gap = (int)(4 * s);
-            int bh = (int)(30 * s);
-            int lineTop = pad;
-            int maxW = 0;
-            int from = 0;
-            for (int ln = 0; ln < BarBreaks.Length; ln++)
+            int pad = (int)(4 * s);
+            int gap = (int)(2 * s);
+            int bh = (int)(32 * s);
+            int x = pad;
+            for (int i = 0; i < barItems.Count; i++)
             {
-                int to = Math.Min(BarBreaks[ln], barItems.Count);
-                int x = pad;
-                for (int i = from; i < to; i++)
-                {
-                    BarItem it = barItems[i];
-                    int w = (int)(it.W * s);
-                    it.Bounds = new Rectangle(x, lineTop, w, bh);
-                    x += w + gap;
-                }
-                if (x - gap + pad > maxW) maxW = x - gap + pad;
-                from = to;
-                lineTop += bh + gap;
+                BarItem it = barItems[i];
+                int w = (int)(it.W * s);
+                it.Bounds = new Rectangle(x, pad, w, bh);
+                x += w + gap;
             }
-            int totalH = lineTop - gap + pad;
+            int maxW = x - gap + pad;
+            int totalH = bh + pad * 2;
 
             Rectangle r = ToClientRect(sel);
             int gy = (int)(8 * s);
-            int bx = r.X;
+            int bx = r.X + (r.Width - maxW) / 2;
             int by = r.Bottom + gy;
             if (by + totalH > Height - 2) by = r.Top - totalH - gy;
             if (by < 2) by = Math.Max(2, Math.Min(Height - totalH - 2, r.Bottom - totalH - gy));
@@ -1082,47 +1097,208 @@ namespace SnapLite
                 Rectangle bb = barItems[i].Bounds;
                 barItems[i].Bounds = new Rectangle(bb.X + bx, bb.Y + by, bb.Width, bb.Height);
             }
+            LayoutPalette();
+        }
+
+        void LayoutPalette()
+        {
+            if (!paletteOpen)
+            {
+                paletteRect = Rectangle.Empty;
+                return;
+            }
+            int gap = (int)(2 * s);
+            int pad = (int)(6 * s);
+            int slotW = (int)(34 * s);
+            int slotH = (int)(32 * s);
+            int w = pad * 2 + slotW * paletteItems.Count + gap * (paletteItems.Count - 1);
+            int h = slotH + pad * 2;
+            int px = barRect.Right - w;
+            if (px < 2) px = 2;
+            if (px + w > Width - 2) px = Width - w - 2;
+            int py = barRect.Top - h - (int)(6 * s);
+            if (py < 2) py = barRect.Bottom + (int)(6 * s);
+            if (py + h > Height - 2) py = Math.Max(2, barRect.Top - h - (int)(6 * s));
+            paletteRect = new Rectangle(px, py, w, h);
+            for (int i = 0; i < paletteItems.Count; i++)
+                paletteItems[i].Bounds = new Rectangle(px + pad + i * (slotW + gap), py + pad, slotW, slotH);
+        }
+
+        static Color BlendInk(Color c, int alpha)
+        {
+            return Color.FromArgb(Math.Max(0, Math.Min(255, alpha)), c.R, c.G, c.B);
+        }
+
+        void DrawBarIcon(Graphics g, BarItem it, Color ink)
+        {
+            float u = s;
+            Rectangle b = it.Bounds;
+            float x = b.X + (b.Width - 18f * u) / 2f;
+            float y = b.Y + (b.Height - 18f * u) / 2f;
+            if (it.Icon == "color")
+            {
+                using (var br = new SolidBrush(curColor))
+                    g.FillEllipse(br, x + 2.3f * u, y + 2.3f * u, 13.4f * u, 13.4f * u);
+                using (var ring = new Pen(Color.FromArgb(115, 95, 105, 120), 1.1f * u))
+                    g.DrawEllipse(ring, x + 2.3f * u, y + 2.3f * u, 13.4f * u, 13.4f * u);
+                return;
+            }
+            using (var pen = new Pen(ink, 1.65f * u))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+                switch (it.Icon)
+                {
+                    case "rect":
+                        using (var path = Native.RoundRect(new RectangleF(x + 3.2f * u, y + 4.2f * u, 11.6f * u, 9.8f * u), 1.8f * u))
+                            g.DrawPath(pen, path);
+                        break;
+                    case "ellipse":
+                        g.DrawEllipse(pen, x + 3f * u, y + 4.2f * u, 12f * u, 9.8f * u);
+                        break;
+                    case "arrow":
+                        g.DrawLine(pen, x + 4.2f * u, y + 13.8f * u, x + 13.8f * u, y + 4.2f * u);
+                        g.DrawLine(pen, x + 13.8f * u, y + 4.2f * u, x + 8.5f * u, y + 4.2f * u);
+                        g.DrawLine(pen, x + 13.8f * u, y + 4.2f * u, x + 13.8f * u, y + 9.5f * u);
+                        break;
+                    case "pen":
+                        g.DrawPolygon(pen, new PointF[] {
+                            new PointF(x + 3.1f * u, y + 14.9f * u), new PointF(x + 4.9f * u, y + 9.6f * u),
+                            new PointF(x + 11.8f * u, y + 2.7f * u), new PointF(x + 15.3f * u, y + 6.2f * u),
+                            new PointF(x + 8.4f * u, y + 13.1f * u)
+                        });
+                        g.DrawLine(pen, x + 10.4f * u, y + 4.1f * u, x + 13.9f * u, y + 7.6f * u);
+                        break;
+                    case "highlight":
+                        using (var soft = new Pen(BlendInk(ink, 105), 5.4f * u))
+                        {
+                            soft.StartCap = LineCap.Round;
+                            soft.EndCap = LineCap.Round;
+                            g.DrawLine(soft, x + 5.6f * u, y + 11.4f * u, x + 12.4f * u, y + 4.6f * u);
+                        }
+                        using (var nib = new Pen(ink, 1.35f * u))
+                        {
+                            nib.StartCap = LineCap.Round;
+                            nib.EndCap = LineCap.Round;
+                            g.DrawLine(nib, x + 3.4f * u, y + 14.4f * u, x + 5.8f * u, y + 12f * u);
+                        }
+                        break;
+                    case "mosaic":
+                        using (var br = new SolidBrush(ink))
+                        {
+                            float cell = 3.1f * u, step = 4.05f * u, sx = x + 2.9f * u, sy = y + 3.1f * u;
+                            for (int rr = 0; rr < 3; rr++)
+                                for (int cc = 0; cc < 3; cc++)
+                                    if (((rr + cc) & 1) == 0) g.FillRectangle(br, sx + cc * step, sy + rr * step, cell, cell);
+                        }
+                        break;
+                    case "text":
+                        g.DrawLine(pen, x + 4.2f * u, y + 4.2f * u, x + 13.8f * u, y + 4.2f * u);
+                        g.DrawLine(pen, x + 9f * u, y + 4.2f * u, x + 9f * u, y + 14.3f * u);
+                        g.DrawLine(pen, x + 6.6f * u, y + 14.3f * u, x + 11.4f * u, y + 14.3f * u);
+                        break;
+                    case "undo":
+                        g.DrawArc(pen, x + 3f * u, y + 5f * u, 11f * u, 9f * u, 0f, -180f);
+                        g.DrawLine(pen, x + 3f * u, y + 9.5f * u, x + 6.8f * u, y + 6f * u);
+                        g.DrawLine(pen, x + 3f * u, y + 9.5f * u, x + 6.8f * u, y + 13f * u);
+                        break;
+                    case "save":
+                        g.DrawLine(pen, x + 9f * u, y + 3f * u, x + 9f * u, y + 11f * u);
+                        g.DrawLine(pen, x + 9f * u, y + 11f * u, x + 5.3f * u, y + 7.3f * u);
+                        g.DrawLine(pen, x + 9f * u, y + 11f * u, x + 12.7f * u, y + 7.3f * u);
+                        g.DrawLine(pen, x + 4.2f * u, y + 12.2f * u, x + 4.2f * u, y + 14.6f * u);
+                        g.DrawLine(pen, x + 4.2f * u, y + 14.6f * u, x + 13.8f * u, y + 14.6f * u);
+                        g.DrawLine(pen, x + 13.8f * u, y + 14.6f * u, x + 13.8f * u, y + 12.2f * u);
+                        break;
+                    case "copy":
+                        using (var back = Native.RoundRect(new RectangleF(x + 3.2f * u, y + 3.2f * u, 8.6f * u, 10f * u), 1.5f * u))
+                            g.DrawPath(pen, back);
+                        using (var front = Native.RoundRect(new RectangleF(x + 6.4f * u, y + 5.6f * u, 8.4f * u, 9.6f * u), 1.5f * u))
+                        using (var pb = new SolidBrush(Color.FromArgb(248, 250, 252)))
+                        {
+                            g.FillPath(pb, front);
+                            g.DrawPath(pen, front);
+                        }
+                        break;
+                    case "pin":
+                        g.DrawEllipse(pen, x + 4.4f * u, y + 2.3f * u, 9.2f * u, 9.2f * u);
+                        g.DrawLine(pen, x + 5.8f * u, y + 10.1f * u, x + 9f * u, y + 14.7f * u);
+                        g.DrawLine(pen, x + 9f * u, y + 14.7f * u, x + 12.2f * u, y + 10.1f * u);
+                        using (var dot = new SolidBrush(ink))
+                            g.FillEllipse(dot, x + 7.4f * u, y + 5.3f * u, 3.2f * u, 3.2f * u);
+                        break;
+                    case "cancel":
+                        g.DrawLine(pen, x + 4.5f * u, y + 4.5f * u, x + 13.5f * u, y + 13.5f * u);
+                        g.DrawLine(pen, x + 13.5f * u, y + 4.5f * u, x + 4.5f * u, y + 13.5f * u);
+                        break;
+                }
+            }
+        }
+
+        void DrawPalette(Graphics g)
+        {
+            if (!paletteOpen || paletteRect.Width <= 0) return;
+            using (var path = Native.RoundRect(paletteRect, 6f * s))
+            using (var bg = new SolidBrush(Color.FromArgb(246, 250, 250, 252)))
+                g.FillPath(bg, path);
+            for (int i = 0; i < paletteItems.Count; i++)
+            {
+                BarItem sw = paletteItems[i];
+                bool over = hoverIndex == 100 + i;
+                if (over)
+                {
+                    RectangleF hb = new RectangleF(sw.Bounds.X + 1, sw.Bounds.Y + 1, sw.Bounds.Width - 2, sw.Bounds.Height - 2);
+                    using (var hp = Native.RoundRect(hb, 5f * s))
+                    using (var hs = new SolidBrush(Color.FromArgb(205, 228, 237, 252)))
+                        g.FillPath(hs, hp);
+                }
+                float d = 15f * s;
+                float cx = sw.Bounds.X + sw.Bounds.Width / 2f, cy = sw.Bounds.Y + sw.Bounds.Height / 2f;
+                using (var sb = new SolidBrush(sw.Swatch))
+                    g.FillEllipse(sb, cx - d / 2f, cy - d / 2f, d, d);
+                bool on = sw.Swatch.ToArgb() == curColor.ToArgb();
+                using (var ring = new Pen(on ? Color.FromArgb(0x2B, 0x6C, 0xF0) : Color.FromArgb(105, 130, 140, 155), on ? 2f * s : 1f * s))
+                    g.DrawEllipse(ring, cx - d / 2f - (on ? 1.8f * s : 0), cy - d / 2f - (on ? 1.8f * s : 0), d + (on ? 3.6f * s : 0), d + (on ? 3.6f * s : 0));
+            }
         }
 
         void DrawBar(Graphics g)
         {
             if (barRect.Width <= 0 || barRect.Height <= 0) return;
-            using (var bgb = new SolidBrush(Color.FromArgb(238, 26, 26, 30)))
-                g.FillRectangle(bgb, barRect);
-            using (var bp = new Pen(Color.FromArgb(90, 255, 255, 255)))
-                g.DrawRectangle(bp, barRect.X, barRect.Y, barRect.Width - 1, barRect.Height - 1);
-
-            var oldHint = g.TextRenderingHint;
-            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-            using (var sf = new StringFormat())
+            var oldMode = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var path = Native.RoundRect(barRect, 6f * s))
+            using (var bgb = new SolidBrush(Color.FromArgb(246, 250, 250, 252)))
+                g.FillPath(bgb, path);
+            for (int i = 0; i < barItems.Count; i++)
             {
-                sf.Alignment = StringAlignment.Center;
-                sf.LineAlignment = StringAlignment.Center;
-                for (int i = 0; i < barItems.Count; i++)
+                BarItem it = barItems[i];
+                bool active = it.Tool != ToolMode.None && it.Tool == tool;
+                bool hover = i == hoverIndex;
+                if (active || hover)
                 {
-                    BarItem it = barItems[i];
-                    if (!it.Swatch.IsEmpty)
-                    {
-                        using (var sw = new SolidBrush(it.Swatch)) g.FillRectangle(sw, it.Bounds);
-                        bool on = it.Swatch.ToArgb() == curColor.ToArgb();
-                        using (var sp = new Pen(on ? Color.FromArgb(0x2B, 0x6C, 0xF0) : Color.FromArgb(150, 255, 255, 255), on ? 3f : 1f))
-                            g.DrawRectangle(sp, it.Bounds.X, it.Bounds.Y, it.Bounds.Width - 1, it.Bounds.Height - 1);
-                        continue;
-                    }
-                    Color bgc;
-                    if (it.Tool != ToolMode.None && it.Tool == tool) bgc = Color.FromArgb(0x2B, 0x6C, 0xF0);
-                    else if (i == hoverIndex) bgc = Color.FromArgb(84, 84, 92);
-                    else bgc = Color.FromArgb(48, 48, 54);
-                    using (var tb = new SolidBrush(bgc)) g.FillRectangle(tb, it.Bounds);
-                    using (var fb = new SolidBrush(Color.FromArgb(240, 240, 240)))
-                        g.DrawString(it.Text, uiFont, fb, it.Bounds, sf);
+                    RectangleF hb = new RectangleF(it.Bounds.X + 1, it.Bounds.Y + 1, it.Bounds.Width - 2, it.Bounds.Height - 2);
+                    using (var hp = Native.RoundRect(hb, 5f * s))
+                    using (var hs = new SolidBrush(active ? Color.FromArgb(225, 228, 237, 250) : Color.FromArgb(190, 236, 239, 244)))
+                        g.FillPath(hs, hp);
                 }
+                Color ink = active ? Color.FromArgb(0x2B, 0x6C, 0xF0) : (hover ? Color.FromArgb(38, 42, 50) : Color.FromArgb(82, 88, 98));
+                if (it.Icon == "undo" && history.Count == 0) ink = Color.FromArgb(175, 180, 188);
+                DrawBarIcon(g, it, ink);
             }
-            g.TextRenderingHint = oldHint;
+            DrawPalette(g);
+            g.SmoothingMode = oldMode;
         }
 
         int HitBar(Point clientPt)
         {
+            if (paletteOpen)
+            {
+                for (int i = 0; i < paletteItems.Count; i++)
+                    if (paletteItems[i].Bounds.Contains(clientPt)) return 100 + i;
+                if (paletteRect.Contains(clientPt)) return -1;
+            }
             if (barRect.Width <= 0 || !barRect.Contains(clientPt)) return -2;
             for (int i = 0; i < barItems.Count; i++)
                 if (barItems[i].Bounds.Contains(clientPt)) return i;
@@ -1131,11 +1307,32 @@ namespace SnapLite
 
         bool BarClick(Point clientPt)
         {
+            if (paletteOpen && !paletteRect.Contains(clientPt) && !barRect.Contains(clientPt))
+            {
+                paletteOpen = false;
+                paletteRect = Rectangle.Empty;
+                hoverIndex = -1;
+                Invalidate();
+                return true;
+            }
             int idx = HitBar(clientPt);
             if (idx == -2) return false;
-            if (idx < 0) return true;
+            if (idx < 0)
+            {
+                if (paletteOpen) { paletteOpen = false; paletteRect = Rectangle.Empty; hoverIndex = -1; Invalidate(); }
+                return true;
+            }
+            if (idx >= 100)
+            {
+                curColor = paletteItems[idx - 100].Swatch;
+                paletteOpen = false;
+                paletteRect = Rectangle.Empty;
+                hoverIndex = -1;
+                Invalidate();
+                return true;
+            }
             BarItem it = barItems[idx];
-            if (!it.Swatch.IsEmpty) { curColor = it.Swatch; Invalidate(); return true; }
+            if (paletteOpen && it.Icon != "color") { paletteOpen = false; paletteRect = Rectangle.Empty; }
             if (it.Tool != ToolMode.None) { SetTool(it.Tool); return true; }
             if (it.Act != null) it.Act();
             return true;
@@ -1144,6 +1341,9 @@ namespace SnapLite
         void SetTool(ToolMode m)
         {
             tool = m;
+            paletteOpen = false;
+            paletteRect = Rectangle.Empty;
+            hoverIndex = -1;
             Cursor = Cursors.Cross;
             Invalidate();
         }
@@ -1648,9 +1848,9 @@ namespace SnapLite
 
         void ShowMenu()
         {
-            int itemW = (int)(46 * s);
+            int itemW = (int)(44 * s);
             int h = (int)(26 * s);
-            int w = itemW * MenuItems.Length + (int)(6 * s);
+            int w = itemW * MenuItems.Length + (int)(4 * s);
             RectangleF sel = SelBounds();
             int x = (int)sel.Right + (int)(4 * s);
             int y = (int)sel.Bottom + (int)(4 * s);
@@ -1667,8 +1867,8 @@ namespace SnapLite
         int MenuHit(Point p)
         {
             if (!menuOn || !menuRect.Contains(p)) return -1;
-            int itemW = (int)(46 * s);
-            int idx = (p.X - menuRect.X - (int)(3 * s)) / Math.Max(1, itemW);
+            int itemW = (int)(44 * s);
+            int idx = (p.X - menuRect.X - (int)(2 * s)) / Math.Max(1, itemW);
             if (idx < 0 || idx >= MenuItems.Length) return -1;
             return idx;
         }
@@ -1686,14 +1886,14 @@ namespace SnapLite
         void DrawMenu(Graphics g)
         {
             if (!menuOn) return;
-            using (var b = new SolidBrush(Color.FromArgb(245, 30, 30, 36)))
-                g.FillRectangle(b, menuRect);
-            using (var p = new Pen(Color.FromArgb(70, 255, 255, 255)))
-                g.DrawRectangle(p, menuRect.X, menuRect.Y, menuRect.Width - 1, menuRect.Height - 1);
-
+            var oldMode = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var shape = Native.RoundRect(menuRect, 5f * s))
+            using (var b = new SolidBrush(Color.FromArgb(246, 250, 250, 252)))
+                g.FillPath(b, shape);
             var old = g.TextRenderingHint;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-            int itemW = (int)(46 * s);
+            int itemW = (int)(44 * s);
             using (var f = new Font("Microsoft YaHei UI", 9f))
             using (var sf = new StringFormat())
             {
@@ -1701,14 +1901,19 @@ namespace SnapLite
                 sf.LineAlignment = StringAlignment.Center;
                 for (int i = 0; i < MenuItems.Length; i++)
                 {
-                    Rectangle r = new Rectangle(menuRect.X + (int)(3 * s) + itemW * i, menuRect.Y + (int)(3 * s), itemW, menuRect.Height - (int)(6 * s));
+                    RectangleF r = new RectangleF(menuRect.X + (int)(2 * s) + itemW * i + 1, menuRect.Y + (int)(2 * s) + 1, itemW - 2, menuRect.Height - (int)(4 * s) - 2);
                     if (i == menuHover)
-                        using (var hb = new SolidBrush(Color.FromArgb(0x2B, 0x6C, 0xF0))) g.FillRectangle(hb, r);
-                    using (var fb = new SolidBrush(Color.FromArgb(238, 238, 238)))
+                    {
+                        using (var hp = Native.RoundRect(r, 4f * s))
+                        using (var hb = new SolidBrush(Color.FromArgb(225, 228, 237, 250)))
+                            g.FillPath(hb, hp);
+                    }
+                    using (var fb = new SolidBrush(i == menuHover ? Color.FromArgb(0x2B, 0x6C, 0xF0) : Color.FromArgb(72, 78, 88)))
                         g.DrawString(MenuItems[i], f, fb, r, sf);
                 }
             }
             g.TextRenderingHint = old;
+            g.SmoothingMode = oldMode;
         }
 
         #endregion

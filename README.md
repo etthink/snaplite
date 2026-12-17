@@ -13,13 +13,13 @@ AIGC:
 
 Windows 上的轻量截图 + 贴图 + 图内选字工具。托盘常驻，默认 `F1` 截图、`F3` 贴图（被占用会自动换备用键，以托盘显示为准）。贴到屏幕上的图可以直接用鼠标拖选里面的文字。
 
-图内选字用的是**完全在本机运行的 RapidOCR**，不调用在线服务。OCR 运行时和模型已迁到项目的 `ocr\` 目录；另提供内嵌该运行时的**单文件发行版 `dist\SnapLite.exe`（约 98 MB）**，可以只复制这一个文件到别的电脑使用。
+图内选字用的是**完全在本机运行的 RapidOCR**，不调用在线服务。OCR 运行时和模型已迁到项目的 `ocr\` 目录，程序直接调用它，不再提供打包成一个大 exe 的单文件版。
 
 ## 一眼看懂
 
 | 项 | 值 |
 | --- | --- |
-| 程序 | 源码版 `SnapLite.exe`（约 59 KB，配同目录 `ocr\`）；单文件发行版 `dist\SnapLite.exe`（约 98 MB，已内嵌 OCR） |
+| 程序 | `SnapLite.exe`（约 62 KB，读取同目录 `ocr\`） |
 | 技术栈 | C# / WinForms（.NET Framework 4.x）；OCR 走本地 Python 子进程 |
 | 识别引擎 | RapidOCR（PP-OCRv6 / ONNX Runtime，CPU），模型和依赖均在本地，不联网 |
 | 截图保存 | `%USERPROFILE%\Pictures\轻截\` |
@@ -27,7 +27,7 @@ Windows 上的轻量截图 + 贴图 + 图内选字工具。托盘常驻，默认
 
 ## 快速开始
 
-1. **只用一个文件**：双击 `dist\SnapLite.exe`，图标进托盘，没有主窗口。首次 OCR 会先把内嵌运行时一次性解压到 `%LOCALAPPDATA%\SnapLite\ocr-runtime-1\`（约 243 MB，可能等几十秒），之后复用；不下载、不联网。也可直接使用项目根目录的 `SnapLite.exe`，它读取同目录 `ocr\` 下的便携运行时。
+1. 双击项目根目录的 `SnapLite.exe`，图标进托盘，没有主窗口。程序与 `ocr\` 文件夹一起使用；整个 `轻截图` 文件夹可以搬到其他路径，不要只复制 exe。
 2. `F1` 截图：单击选窗口，或拖拽选区 → 进入编辑态（矩形/椭圆/箭头/画笔/荧光笔/马赛克/文字）。之后**左键单击托盘图标就能截图**（不用双击），右键是菜单。
 3. `F3` 贴图：把剪贴板里的图贴到屏幕上。编辑态按 `Ctrl+T` 也能直接把当前画面转成贴图。
 4. 贴图后**等左上角提示「文字可直接拖选」**，鼠标移到文字上会变成 I 形光标，按住拖动即可划选，松开弹出小菜单（复制 / 全部 / 关闭）。
@@ -39,8 +39,7 @@ Windows 上的轻量截图 + 贴图 + 图内选字工具。托盘常驻，默认
 
 ```
 轻截图\
-├─ SnapLite.exe              源码版程序（约 59 KB，读取同目录 ocr\）
-├─ dist\SnapLite.exe          单文件发行版（约 98 MB，内嵌完整离线 OCR），本地构建不纳入 Git
+├─ SnapLite.exe              程序（约 62 KB，读取同目录 ocr\）
 ├─ ocr\                       离线 OCR 运行时
 │   ├─ server.py            本地 HTTP 服务，仅监听 127.0.0.1
 │   ├─ requirements.txt     实际依赖版本
@@ -57,8 +56,7 @@ Windows 上的轻量截图 + 贴图 + 图内选字工具。托盘常驻，默认
     ├─ SnapLite.cs           主程序（约 2050 行，全部 UI 与交互）
     ├─ Ocr.cs                识别入口封装（本地优先，系统 OCR 兜底）
     ├─ OcrLocal.cs           本地 OCR 服务的 HTTP 客户端 + 进程管理
-    ├─ compile.ps1           编译约 59 KB 的源码版（用系统自带 csc.exe）
-    ├─ package.ps1           压缩 ocr\ 并编译约 98 MB 的单文件发行版
+    ├─ compile.ps1           编译约 62 KB 的程序（用系统自带 csc.exe）
     └─ app.ico               程序图标
 ```
 
@@ -69,8 +67,7 @@ Windows 上的轻量截图 + 贴图 + 图内选字工具。托盘常驻，默认
 | 加一个标注工具 | `02` 第四章，`BuildBar()` + `OnMouseMove/Up` |
 | 调贴图选字手感 | `02` 第五章（`BuildTextModel` / `HitCell` / `OnMouseUp`） |
 | 换 OCR 引擎 | `02` 第六章，只改 `OcrWrap.Recognize` 内部分支 |
-| 重新编译源码版 | `03`，`src` 下执行 `powershell -File .\compile.ps1` |
-| 生成单文件发行版 | `src\package.ps1`，产物为 `dist\SnapLite.exe` |
+| 重新编译 | `03`，`src` 下执行 `powershell -File .\compile.ps1`，再把产物复制到项目根目录 |
 | 识别服务起不来 | `04` 第六章排障 |
 | 别改坏的地方 | `05` 第六章坑位清单 |
 
@@ -84,5 +81,5 @@ Windows 上的轻量截图 + 贴图 + 图内选字工具。托盘常驻，默认
 
 - 源码备份：`src` 同级的上一版文件不随本包分发，历史版本在开发工作目录里保留为 `*.bak`。
 - 程序回滚：先结束旧进程，再用上一版 `SnapLite.exe` 覆盖；历史版本在 Git 中。
-- OCR 运行时在 `ocr\python\`，原件已从旧的 `AppData\Local\Programs\OcrEngine` 迁入项目；单文件版失效时删除 `%LOCALAPPDATA%\SnapLite\ocr-runtime-1\` 后重启即可重新解压，见 `04`。
+- OCR 运行时在 `ocr\python\`，原件已从旧的 `AppData\Local\Programs\OcrEngine` 迁入项目；不要只移动 exe，见 `04`。
 *（内容由AI生成，仅供参考）*

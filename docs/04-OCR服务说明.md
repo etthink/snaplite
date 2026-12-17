@@ -8,13 +8,12 @@ SnapLite 的图内选字由本机 Python 子进程完成，引擎是 RapidOCR（
 
 | 项 | 值 |
 | --- | --- |
-| 源码版运行时目录 | 项目根目录 `ocr\`（exe 同级） |
+| 运行时目录 | 项目根目录 `ocr\`（与 `SnapLite.exe` 同级） |
 | 启动脚本 | `ocr\server.py` |
 | 便携解释器 | `ocr\python\pythonw.exe`，Python 3.14 Windows x64，无黑框、不依赖系统 Python |
 | 依赖与模型 | `ocr\python\Lib\site-packages\`（约 243 MB） |
 | 监听地址 | `127.0.0.1:57321`（仅本机回环） |
 | 引擎配置 | `EngineConfig.onnxruntime.intra_op_num_threads = 8` |
-| 单文件发行版 | `dist\SnapLite.exe` 内嵌本目录的压缩包，首次 OCR 或启动预热时解压到 `%LOCALAPPDATA%\SnapLite\ocr-runtime-1\` |
 
 旧版写死在 `C:\Users\ThinkPad\AppData\Local\Programs\OcrEngine` 的独立安装已移入项目。便携运行时删除了 pip、测试/缓存、OpenCV 的 FFmpeg 视频编解码库、Pillow 的 AVIF/WebP/ImageCms 插件及未用的 tcl/tk；保留部分已做真实推理验证。
 
@@ -61,14 +60,13 @@ SnapLite 的图内选字由本机 Python 子进程完成，引擎是 RapidOCR（
 
 - 释放后 `_lastTry` 重置，下一次真正需要 OCR 时能立刻重启服务，不会卡在 20 秒节流里。
 - 退出程序最多等清理线程 7 秒；正常优雅关闭不到 1 秒，服务繁忙时仍走进程兜底。
-- 单文件版提取目录带修订号，解压完成前不写 `.ready` 标记；下次启动看到标记直接复用。解压源是 exe 内嵌的 ZIP，不产生外网请求。
+- 不生成单文件大 exe，不做运行时解压；`SnapLite.exe` 始终直接调用同级 `ocr\` 下的便携 Python，整个文件夹可整体搬移。
 
 `OcrWrap.Recognize` 是旧的识别结果窗口使用的入口：先调 `LocalOcr`，失败再试 Windows 自带 OCR。当前贴图选字必须拿到坐标，所以 `PinForm.StartOcr` 直接调 `LocalOcr.RecognizeItems`，不会走没有字符坐标的系统 OCR。
 
 ## 四、第一次识别为什么慢
 
-- 源码版：首次需要启动 Python、导入 OpenCV/ONNX 并加载模型，实测冷启动约 2～6 秒；之后单次识别约 0.5～3 秒，取决于图片大小、分辨率和 CPU。
-- 单文件版：**第一次**还要把约 98 MB 的压缩包解压成约 243 MB 的运行时（几千个文件），在本次测试机上从启动到 `/ping` 就绪共约 34 秒（含程序启动后 10 秒的延迟预热）。只发生一次，之后直接复用 `%LOCALAPPDATA%\SnapLite\ocr-runtime-1\`。
+首次需要启动 Python、导入 OpenCV/ONNX 并加载模型，实测冷启动约 2～6 秒；之后单次识别约 0.5～3 秒，取决于图片大小、分辨率和 CPU。启动后 10 秒的后台预热通常会提前把常用模型加载好。
 
 ## 五、手动测试
 
@@ -92,9 +90,8 @@ Invoke-RestMethod http://127.0.0.1:57321/shutdown
 
 | 现象 | 排查 |
 | --- | --- |
-| 提示「文字识别不可用：本地识别服务未能启动」 | 确认 exe 同级有 `ocr\server.py` 和 `ocr\python\pythonw.exe`（源码版），或 `%LOCALAPPDATA%\SnapLite\ocr-runtime-1\` 完整（单文件版）；删掉错误的解压目录后重启会重新解压 |
+| 提示「文字识别不可用：本地识别服务未能启动」 | 确认 exe 同级有 `ocr\server.py` 和 `ocr\python\pythonw.exe`；整个 `ocr\` 文件夹要与 exe 放在一起 |
 | OCR 报模块导入错误 | 运行时缺文件或被裁剪坏；从完整 `ocr\` 重新打包/部署 |
 | `/ping` 连不上 | 手动用 `ocr\python\python.exe ocr\server.py` 在前台运行看错误输出 |
 | 端口被占 | `Get-NetTCPConnection -LocalPort 57321` 或 `netstat -ano | findstr 57321` 查进程 |
-| 释放后要等很久才识别 | 本版已修复；确认运行的是新编译的 59 KB 源码版或 98 MB 单文件版 |
-| 单文件版旧版本报错 | 删除 `%LOCALAPPDATA%\SnapLite\ocr-runtime-1\` 再运行；本版修订号为 `1` |
+| 释放后要等很久才识别 | 本版已修复；确认运行的是新编译的约 62 KB 的 `SnapLite.exe` |
