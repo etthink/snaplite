@@ -44,21 +44,21 @@ SnapLite 的图内选字由本机 Python 子进程完成，引擎是 RapidOCR（
 
 ### GET /shutdown
 
-回答 `{"ok": true}` 后触发 `serve_forever` 退出，用于退出程序时清理本地 OCR 子进程。托盘不再保留手动「释放识别引擎」入口。
+回答 `{"ok": true}` 后触发 `serve_forever` 退出。现在每次识别完成都由客户端立即调用它，让一次性 OCR 子进程退出、内存归还系统；程序退出时也用它清理。
 
 ## 三、客户端与生命周期（OcrLocal.cs）
 
 | 方法 | 行为 |
 | --- | --- |
-| `EnsureRunning()` | 探活；需要时启动本地 `pythonw.exe server.py` 并轮询等待，供 `StartOcr` 识别调用，同时清除“已释放”标记 |
-| `WarmIfAllowed()` | 启动 10 秒后的后台预热；已被 `Shutdown()` 标记释放时不再重新拉起 |
-| `RecognizeItems(bmp, ...)` | 位图转 PNG → `POST /ocr`（超时 120 秒）→ 解析为 `List<OcrItem>` |
-| `Shutdown()` | 标记释放、请求 `/shutdown`、确认端口关闭；若超时则兜底结束本项目路径下的 `pythonw.exe` |
+| `EnsureRunning()` | 探活；仅在真正需要识别时启动本地 `pythonw.exe server.py` 并轮询等待，不后台预热 |
+| `RecognizeItems(bmp, ...)` | 以 `_workLock` 串行整个事务：位图转 PNG → `POST /ocr`（超时 120 秒）→ 解析 `List<OcrItem>`；`finally` 必调 `Shutdown()` |
+| `Shutdown()` | 重置失败节流、请求 `/shutdown`、确认端口关闭并释放 `_launchedPid`；若超时则兜底结束本项目路径下的 `pythonw.exe` |
 | `KillServer()` | 按项目运行时 `pythonw.exe` 的完整路径（或本次启动的 PID）精确结束进程，不会碰其他 Python 程序 |
 
 要点：
 
-- 释放后 `_lastTry` 重置，下一次真正需要 OCR 时能立刻重启服务，不会卡在 20 秒节流里。
+- `_workLock` 防止多个贴图同时识别时互相把对方的服务关掉；`Shutdown()` 重置 `_lastTry`，下一次需要 OCR 能立刻重新拉起。
+- 每次识别都会启动冷进程，结束后进程完全退出；空闲时不预热、不常驻，工作内存主要只剩 SnapLite 自身。
 - 退出程序最多等清理线程 7 秒；正常优雅关闭不到 1 秒，服务繁忙时仍走进程兜底。
 - 不生成单文件大 exe，不做运行时解压；`SnapLite.exe` 始终直接调用同级 `ocr\` 下的便携 Python，整个文件夹可整体搬移。
 
@@ -69,9 +69,9 @@ SnapLite 的图内选字由本机 Python 子进程完成，引擎是 RapidOCR（
 
 `OcrTextLayout.GroupRows()` 负责过滤空词条、按垂直中心全序排序、动态聚类行、行内按 X 排序；`JoinLines()` 在行间加换行，同一行词条间按视觉间隙、ASCII 词连接或中英文边界补空格。贴图字符模型和两条复制路径共用这套逻辑，避免逐词条硬换行或中英文粘连。
 
-## 四、第一次识别为什么慢
+## 四、为什么每次识别都要等几秒
 
-首次需要启动 Python、导入 OpenCV/ONNX 并加载模型，实测冷启动约 2～6 秒；之后单次识别约 0.5～3 秒，取决于图片大小、分辨率和 CPU。启动后 10 秒的后台预热通常会提前把常用模型加载好。
+为了把空闲内存压到最低，本版有意取消了后台预热与常驻服务。每次触发截图取字或贴图自动识别，都临时启动 Python、导入 OpenCV/ONNX 并加载模型；最终版实测一次截图取字从触发到结果复制完成约 3.7 秒（CPU/图片大小不同会变化），随后服务立即退出。代价是每次多等约 2～4 秒，换来空闲时零 `pythonw.exe`、SnapLite 工作集约 0.9 MB（私有提交约 23 MB，不含识别瞬间的临时峰值）。
 
 ## 五、手动测试
 
@@ -99,4 +99,5 @@ Invoke-RestMethod http://127.0.0.1:57321/shutdown
 | OCR 报模块导入错误 | 运行时缺文件或被裁剪坏；从完整 `ocr\` 重新打包/部署 |
 | `/ping` 连不上 | 手动用 `ocr\python\python.exe ocr\server.py` 在前台运行看错误输出 |
 | 端口被占 | `Get-NetTCPConnection -LocalPort 57321` 或 `netstat -ano | findstr 57321` 查进程 |
-| 直接取字少空格/乱换行 | 确认运行的是约 61 KB 的最新 `SnapLite.exe`；本版已用 `OcrTextLayout` 统一整理自然段落 |
+| 直接取字少空格/乱换行 | 确认运行的是约 62 KB（64,000 字节）的最新 `SnapLite.exe`；本版已用 `OcrTextLayout` 统一整理自然段落 |
+| 想降低空闲内存 | 本版已改为按需 OCR：不识别时没有 Python 子进程，空闲 SnapLite 工作集约 1 MB；识别瞬间的高内存是临时值，几秒后释放 |

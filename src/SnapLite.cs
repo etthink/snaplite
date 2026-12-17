@@ -9,6 +9,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace SnapLite
 {
@@ -33,6 +34,8 @@ namespace SnapLite
         [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
         [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
         [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr hIcon);
+        [DllImport("kernel32.dll")] public static extern IntPtr GetCurrentProcess();
+        [DllImport("psapi.dll")] public static extern bool EmptyWorkingSet(IntPtr hProcess);
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
         [StructLayout(LayoutKind.Sequential)]
@@ -97,14 +100,7 @@ namespace SnapLite
                 Scale = Math.Max(1f, g.DpiX / 96f);
             }
 
-            WarmOcr();
             Application.Run(new App());
-        }
-
-        // 后台预热本地 OCR 服务，避免首次选字时等待模型加载
-        public static void WarmOcr()
-        {
-            ThreadPool.QueueUserWorkItem(delegate { try { Thread.Sleep(10000); LocalOcr.WarmIfAllowed(); } catch { } });
         }
 
         // 已有实例在跑：通知它弹一个托盘提示，然后自己退出
@@ -130,6 +126,8 @@ namespace SnapLite
         public static NotifyIcon Tray;
         static Icon trayIcon;
         readonly HostForm host;
+        System.Windows.Forms.Timer promoteTimer;
+        System.Windows.Forms.Timer memoryTimer;
         string shotKey = "未注册", pinKey = "未注册";
 
         static readonly string[] ShotCands = new string[] {
@@ -148,6 +146,77 @@ namespace SnapLite
             host.Hotkey += OnHotkey;
             BuildTray();
             StartHintListener();
+            StartHousekeeping();
+        }
+
+        // Windows 11 默认把新程序的托盘图标收进 ^ 溢出区。当前 exe 首次注册图标后，
+        // 将它自己的 NotifyIconSettings.IsPromoted 设为 1，让托盘图标直接常显。
+        static bool TryPromoteTrayIcon()
+        {
+            try
+            {
+                string exe = Path.GetFullPath(Application.ExecutablePath);
+                using (var root = Registry.CurrentUser.OpenSubKey(@"Control Panel\NotifyIconSettings", true))
+                {
+                    if (root == null) return false;
+                    foreach (var name in root.GetSubKeyNames())
+                    {
+                        using (var key = root.OpenSubKey(name, true))
+                        {
+                            if (key == null) continue;
+                            string path = key.GetValue("ExecutablePath") as string;
+                            if (string.IsNullOrEmpty(path)) continue;
+                            try { if (!string.Equals(Path.GetFullPath(path), exe, StringComparison.OrdinalIgnoreCase)) continue; }
+                            catch { continue; }
+                            object promoted = key.GetValue("IsPromoted");
+                            if (!(promoted is int) || (int)promoted != 1)
+                                key.SetValue("IsPromoted", 1, RegistryValueKind.DWord);
+                            object hidden = key.GetValue("IsHidden");
+                            if (hidden is int && (int)hidden != 0)
+                                key.SetValue("IsHidden", 0, RegistryValueKind.DWord);
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        static void TrimWorkingSet()
+        {
+            try { GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect(); } catch { }
+            try { Native.EmptyWorkingSet(Native.GetCurrentProcess()); } catch { }
+        }
+
+        void StartHousekeeping()
+        {
+            promoteTimer = new System.Windows.Forms.Timer();
+            promoteTimer.Interval = 300;
+            int tries = 0;
+            promoteTimer.Tick += delegate
+            {
+                tries++;
+                if (TryPromoteTrayIcon() || tries >= 15)
+                {
+                    promoteTimer.Stop();
+                    promoteTimer.Dispose();
+                }
+            };
+            promoteTimer.Start();
+
+            // OCR 不常驻。空闲时回收已关闭窗体的 GDI/位图，并把工作集还给系统。
+            memoryTimer = new System.Windows.Forms.Timer();
+            memoryTimer.Interval = 2500;
+            memoryTimer.Tick += delegate
+            {
+                if (Application.OpenForms.Count <= 1)
+                {
+                    TrimWorkingSet();
+                    memoryTimer.Interval = 15000;
+                }
+            };
+            memoryTimer.Start();
         }
 
         // 监听“重复启动”信号：第二次双击 exe 时不再起新进程，只在这里给个提醒
@@ -203,6 +272,17 @@ namespace SnapLite
         {
             if (Tray == null) return;
             Tray.ShowBalloonTip(2000, title, text, ToolTipIcon.None);
+        }
+
+        // 其他程序短暂占用剪贴板时重试几次，避免偶发“复制失败”。
+        public static bool SetClipboardText(string text)
+        {
+            for (int i = 0; i < 6; i++)
+            {
+                try { Clipboard.SetText(text); return true; }
+                catch { Thread.Sleep(35); }
+            }
+            return false;
         }
 
         static Icon BuildIcon()
@@ -1104,26 +1184,26 @@ namespace SnapLite
             paletteItems.Clear();
             paletteOpen = false;
             paletteRect = Rectangle.Empty;
-            AddButton("rect", "矩形", 32, ToolMode.Rect, null);
-            AddButton("ellipse", "椭圆", 32, ToolMode.Ellipse, null);
-            AddButton("arrow", "箭头", 32, ToolMode.Arrow, null);
-            AddButton("pen", "画笔", 32, ToolMode.Pen, null);
-            AddButton("highlight", "荧光笔", 32, ToolMode.Highlight, null);
-            AddButton("mosaic", "马赛克", 32, ToolMode.Mosaic, null);
-            AddButton("text", "文字", 32, ToolMode.Text, null);
-            AddButton("undo", "撤销", 32, ToolMode.None, delegate { Undo(); });
-            AddButton("color", "颜色", 36, ToolMode.None, delegate
+            AddButton("rect", "矩形", 26, ToolMode.Rect, null);
+            AddButton("ellipse", "椭圆", 26, ToolMode.Ellipse, null);
+            AddButton("arrow", "箭头", 26, ToolMode.Arrow, null);
+            AddButton("pen", "画笔", 26, ToolMode.Pen, null);
+            AddButton("highlight", "荧光笔", 26, ToolMode.Highlight, null);
+            AddButton("mosaic", "马赛克", 26, ToolMode.Mosaic, null);
+            AddButton("text", "文字", 26, ToolMode.Text, null);
+            AddButton("undo", "撤销", 26, ToolMode.None, delegate { Undo(); });
+            AddButton("color", "颜色", 28, ToolMode.None, delegate
             {
                 paletteOpen = !paletteOpen;
                 hoverIndex = -1;
                 LayoutPalette();
                 Invalidate();
             });
-            AddButton("save", "保存", 32, ToolMode.None, delegate { DoSave(); });
-            AddButton("copy", "复制", 32, ToolMode.None, delegate { DoCopy(); });
-            AddButton("ocr", "识别并复制文字", 32, ToolMode.None, delegate { DoOcrCopy(); });
-            AddButton("pin", "贴图", 32, ToolMode.None, delegate { DoPin(); });
-            AddButton("cancel", "取消", 32, ToolMode.None, delegate { Close(); });
+            AddButton("save", "保存", 26, ToolMode.None, delegate { DoSave(); });
+            AddButton("copy", "复制", 26, ToolMode.None, delegate { DoCopy(); });
+            AddButton("ocr", "识别并复制文字", 26, ToolMode.None, delegate { DoOcrCopy(); });
+            AddButton("pin", "贴图", 26, ToolMode.None, delegate { DoPin(); });
+            AddButton("cancel", "取消", 26, ToolMode.None, delegate { Close(); });
             foreach (var c in PaletteColors)
             {
                 BarItem sw = new BarItem();
@@ -1136,9 +1216,9 @@ namespace SnapLite
 
         void LayoutBar()
         {
-            int pad = (int)(4 * s);
-            int gap = (int)(2 * s);
-            int bh = (int)(32 * s);
+            int pad = (int)(2 * s);
+            int gap = (int)(1 * s);
+            int bh = (int)(26 * s);
             int x = pad;
             for (int i = 0; i < barItems.Count; i++)
             {
@@ -1175,10 +1255,10 @@ namespace SnapLite
                 paletteRect = Rectangle.Empty;
                 return;
             }
-            int gap = (int)(2 * s);
-            int pad = (int)(6 * s);
-            int slotW = (int)(34 * s);
-            int slotH = (int)(32 * s);
+            int gap = 0;
+            int pad = (int)(4 * s);
+            int slotW = (int)(28 * s);
+            int slotH = (int)(26 * s);
             int w = pad * 2 + slotW * paletteItems.Count + gap * (paletteItems.Count - 1);
             int h = slotH + pad * 2;
             int px = barRect.Right - w;
@@ -1556,12 +1636,10 @@ namespace SnapLite
                         else
                         {
                             string recognized = OcrTextLayout.JoinLines(list);
-                            try
-                            {
-                                Clipboard.SetText(recognized);
+                            if (App.SetClipboardText(recognized))
                                 PushToast("已复制识别文字 " + recognized.Length + " 字 · " + ms + " ms");
-                            }
-                            catch (Exception ex) { PushToast("复制失败：" + ex.Message); }
+                            else
+                                PushToast("复制失败：剪贴板被其他程序占用");
                         }
                         Invalidate();
                     });
@@ -1938,8 +2016,8 @@ namespace SnapLite
 
         void ShowMenu()
         {
-            int itemW = (int)(44 * s);
-            int h = (int)(26 * s);
+            int itemW = (int)(38 * s);
+            int h = (int)(24 * s);
             int w = itemW * MenuItems.Length + (int)(4 * s);
             RectangleF sel = SelBounds();
             int x = (int)sel.Right + (int)(4 * s);
@@ -1957,7 +2035,7 @@ namespace SnapLite
         int MenuHit(Point p)
         {
             if (!menuOn || !menuRect.Contains(p)) return -1;
-            int itemW = (int)(44 * s);
+            int itemW = (int)(38 * s);
             int idx = (p.X - menuRect.X - (int)(2 * s)) / Math.Max(1, itemW);
             if (idx < 0 || idx >= MenuItems.Length) return -1;
             return idx;
@@ -1983,7 +2061,7 @@ namespace SnapLite
                 g.FillPath(b, shape);
             var old = g.TextRenderingHint;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-            int itemW = (int)(44 * s);
+            int itemW = (int)(38 * s);
             using (var f = new Font("Microsoft YaHei UI", 9f))
             using (var sf = new StringFormat())
             {
@@ -2012,8 +2090,8 @@ namespace SnapLite
         {
             string t = SelText();
             if (t.Length == 0) { ShowTip("没有选中文字"); return; }
-            try { Clipboard.SetText(t); ShowTip("已复制 " + t.Length + " 字"); }
-            catch (Exception ex) { ShowTip("复制失败：" + ex.Message); }
+            if (App.SetClipboardText(t)) ShowTip("已复制 " + t.Length + " 字");
+            else ShowTip("复制失败：剪贴板被其他程序占用");
         }
 
         void CopyAll()
@@ -2021,8 +2099,8 @@ namespace SnapLite
             if (ocrLoading) { ShowTip("正在识别，稍等一下"); return; }
             string t = AllText();
             if (t.Length == 0) { ShowTip("图里没有识别到文字"); return; }
-            try { Clipboard.SetText(t); ShowTip("已复制全部 " + t.Length + " 字"); }
-            catch (Exception ex) { ShowTip("复制失败：" + ex.Message); }
+            if (App.SetClipboardText(t)) ShowTip("已复制全部 " + t.Length + " 字");
+            else ShowTip("复制失败：剪贴板被其他程序占用");
         }
 
         protected override void OnPaint(PaintEventArgs e)

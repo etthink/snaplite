@@ -128,9 +128,9 @@ namespace SnapLite
         public const int Port = 57321;
 
         static readonly object _lock = new object();
+        static readonly object _workLock = new object();
         static DateTime _lastTry = DateTime.MinValue;
         static bool _up;
-        static volatile bool _releasedByUser;
         static int _launchedPid;
 
         static string BaseUrl { get { return "http://127.0.0.1:" + Port; } }
@@ -202,22 +202,11 @@ namespace SnapLite
             return true;
         }
 
-        /// <summary>确保服务可用；仅由首次识别调用，会解除此前的“释放”状态。</summary>
+        /// <summary>确保服务可用；仅在真正需要识别时调用，不做后台预热。</summary>
         public static bool EnsureRunning()
         {
             lock (_lock)
             {
-                _releasedByUser = false;
-                return EnsureRunningCore();
-            }
-        }
-
-        /// <summary>后台预热；用户已主动释放时不再把服务拉起。</summary>
-        public static bool WarmIfAllowed()
-        {
-            lock (_lock)
-            {
-                if (_releasedByUser) return false;
                 return EnsureRunningCore();
             }
         }
@@ -240,8 +229,21 @@ namespace SnapLite
             return false;
         }
 
-        /// <summary>识别整张图，返回带原图坐标的词条；失败返回 null</summary>
+        /// <summary>识别整张图，返回带原图坐标的词条；失败返回 null。识别结束立即关闭 OCR 子进程，不常驻内存。</summary>
         public static List<OcrItem> RecognizeItems(Bitmap src, out int ms, out string err)
+        {
+            // 多个贴图可能同时请求 OCR：串行执行，避免一个请求结束时关掉另一个仍在使用的服务。
+            lock (_workLock)
+            {
+                try { return RecognizeItemsCore(src, out ms, out err); }
+                finally
+                {
+                    try { Shutdown(); } catch { }
+                }
+            }
+        }
+
+        static List<OcrItem> RecognizeItemsCore(Bitmap src, out int ms, out string err)
         {
             ms = 0;
             err = null;
@@ -331,10 +333,9 @@ namespace SnapLite
             }
         }
 
-        /// <summary>关闭常驻服务，释放内存；下次识别会自动重新拉起</summary>
+        /// <summary>关闭本次 OCR 子进程，释放内存；每次识别结束和程序退出时调用。</summary>
         public static bool Shutdown()
         {
-            _releasedByUser = true;
             lock (_lock)
             {
                 _lastTry = DateTime.MinValue;
@@ -346,7 +347,7 @@ namespace SnapLite
                     // 等端口真正关闭；通常几十毫秒内完成。
                     for (int i = 0; i < 30; i++)
                     {
-                        if (!Ping(80)) return true;
+                        if (!Ping(80)) { _launchedPid = 0; return true; }
                         Thread.Sleep(50);
                     }
                 }
