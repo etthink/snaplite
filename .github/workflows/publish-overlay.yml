@@ -1,0 +1,60 @@
+name: Publish SnapLite v0.3.0-alpha.2
+
+on:
+  push:
+    branches: [rewrite/snaplite-v0.3]
+    paths: ['.github/workflows/publish-overlay.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: snaplite-v0.3.0-alpha.2
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v0.3.0-alpha.2
+      TESTED_SHA: 3a94fba955879a0a1ecd12306b22b95512e6296a
+      RUN_ID: '50150635107'
+    steps:
+      - name: Verify final Windows build and selection test
+        run: |
+          set -euo pipefail
+          gh run watch "$RUN_ID" --exit-status --interval 5
+          test "$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq .head_sha)" = "$TESTED_SHA"
+          test "$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq .conclusion)" = success
+          gh run download "$RUN_ID" --name SnapLite-v03-win-x64 --dir SnapLite
+          test -f SnapLite/SnapLite.exe
+          for check in 'pass=True' 'no_main_window=True' 'overlay_retained=True' 'pin_visible=True' 'clipboard_selection=True' 'selected_text=Snap'; do grep -Fq "$check" SnapLite/ui-smoke.txt; done
+          cat SnapLite/ui-smoke.txt
+          zip -q -r "SnapLite-$TAG-win-x64.zip" SnapLite
+          sha256sum "SnapLite-$TAG-win-x64.zip" > "SnapLite-$TAG-win-x64.zip.sha256"
+      - name: Publish portable preview
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then echo "Release exists"; exit 0; fi
+          cat > notes.md <<'EOF'
+          ## SnapLite 0.3 · PixPin 式截图与贴图选字
+
+          先退出所有旧版 SnapLite.exe，解压完整目录并运行 SnapLite.exe（Windows x64 / .NET Framework 4.8）。
+          
+          - 启动只驻留托盘，无主窗口。F7 截图、F8 从剪贴板贴图，实际快捷键以托盘为准。
+          - 在原屏幕框选、调整选区、标注、取字、保存、复制；不打开独立编辑窗口。
+          - 截图点击贴图，原位置出现置顶图片，自动 OCR。
+          - 直接拖选图片中文字，点击复制或 Ctrl+C；Shift+C 复制全文，Alt 拖动移动，滚轮缩放。
+          - 纯 C# PP-OCRv6 Small，无 Python 或网络服务。
+          
+          Windows CI 验证无主窗口、热键注册与模拟消息、覆盖层选区裁剪、贴图、真实 OCR、字符拖选和剪贴板结果。
+          实际物理按键、Explorer 托盘显示及复杂多屏场景仍需桌面验收，因此标为预发布版。
+          
+          验收日志：https://github.com/etthink/snaplite/actions/runs/50150635107
+          EOF
+          gh release create "$TAG" "SnapLite-$TAG-win-x64.zip" "SnapLite-$TAG-win-x64.zip.sha256" --target "$TESTED_SHA" --title "SnapLite 0.3 · 原位截图与贴图选字" --notes-file notes.md --prerelease
