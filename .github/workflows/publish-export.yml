@@ -1,0 +1,49 @@
+name: Publish SnapLite v0.3.0-alpha.4
+on:
+  push:
+    branches: [rewrite/snaplite-v0.3]
+    paths: ['.github/workflows/publish-export.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: snaplite-v0.3.0-alpha.4
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v0.3.0-alpha.4
+      TESTED_SHA: 642d4f90cbcaa2eca7223f05c64a4a07f12c779f
+      RUN_ID: '50160920491'
+    steps:
+      - name: Verify tested Windows package
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq .head_sha)" = "$TESTED_SHA"
+          test "$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq .conclusion)" = success
+          gh run download "$RUN_ID" --name SnapLite-v03-win-x64 --dir SnapLite
+          test -f SnapLite/SnapLite.exe
+          for check in 'pass=True' 'no_main_window=True' 'selection_repeated=True' 'dpi_icon_scaling=True' 'export_signature_and_formats=True'; do grep -Fq "$check" SnapLite/ui-smoke.txt; done
+          zip -q -r "SnapLite-$TAG-win-x64.zip" SnapLite
+          sha256sum "SnapLite-$TAG-win-x64.zip" > "SnapLite-$TAG-win-x64.zip.sha256"
+      - name: Publish preview
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then echo "Release exists"; exit 0; fi
+          cat > notes.md <<'EOF'
+          ## SnapLite 0.3 Alpha 4
+          - 保存时根据短边至少 600 px 和右下角平滑区域判断自动添加小型 ETThink 署名，二维码指向 http://www.etthink.com/，中央为原标志，灰色细线图标及网站、投稿邮箱。
+          - 仅保存添加，不改变贴图、剪贴板或 OCR。空闲区域判断为保守像素启发式，不是语义判断。
+          - PNG / JPG（95质量）可选，记忆保存目录和格式。
+          - 浅色圆角浮动工具栏、统一矢量图标、分组间隔、DPI 适配、选中蓝色、独立尺寸提示。
+          - 保留 F7/F8、无主窗口、原位标注、贴图直接选字和纯 C# OCR。
+          Windows 自动编译及回归测试通过，完整目录 31.98 MiB。尚未在实体多屏显示器上进行视觉验收。
+          使用前退出旧版 SnapLite.exe，完整解压，运行 SnapLite.exe。需要 .NET Framework 4.8，无需 Python。
+          测试日志：https://github.com/etthink/snaplite/actions/runs/50160920491
+          EOF
+          gh release create "$TAG" "SnapLite-$TAG-win-x64.zip" "SnapLite-$TAG-win-x64.zip.sha256" --target "$TESTED_SHA" --title "SnapLite 0.3 · ETThink 署名与工具栏优化" --notes-file notes.md --prerelease
