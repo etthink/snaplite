@@ -1,0 +1,11 @@
+# 本地便携 OCR 运行时（约 243 MB，第三方解释器、依赖和模型）
+/ocr/python/
+
+# 构建产物；单文件发行版由 src/package.ps1 生成
+/dist/
+/src/*.exe
+
+# Python 运行缓存
+__pycache__/
+*.py[cod]
+.ready

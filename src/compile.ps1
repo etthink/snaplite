@@ -17,6 +17,7 @@ $list = @(
   "/nologo", "/target:winexe", "/optimize+", "/platform:anycpu",
   "/out:$d\SnapLite.exe",
   "/r:System.dll", "/r:System.Core.dll", "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll",
+  "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll",
   "/r:C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Web.Extensions.dll",
   "/r:$gac"
 )

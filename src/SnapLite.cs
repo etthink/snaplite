@@ -91,7 +91,7 @@ namespace SnapLite
         // 后台预热本地 OCR 服务，避免首次选字时等待模型加载
         public static void WarmOcr()
         {
-            ThreadPool.QueueUserWorkItem(delegate { try { Thread.Sleep(10000); LocalOcr.EnsureRunning(); } catch { } });
+            ThreadPool.QueueUserWorkItem(delegate { try { Thread.Sleep(10000); LocalOcr.WarmIfAllowed(); } catch { } });
         }
 
         // 已有实例在跑：通知它弹一个托盘提示，然后自己退出
@@ -154,7 +154,7 @@ namespace SnapLite
                                 {
                                     host.BeginInvoke((MethodInvoker)delegate
                                     {
-                                        Notify("轻截图已经在运行", "托盘里已经有了（可能折叠在 ^ 中），F1 截图 / F3 贴图");
+                                        Notify("轻截图已经在运行", "托盘里已经有了（可能折叠在 ^ 中），" + shotKey + " 截图 / " + pinKey + " 贴图");
                                     });
                                 }
                             }
@@ -242,11 +242,10 @@ namespace SnapLite
                 var t = new Thread(delegate()
                 {
                     try { LocalOcr.Shutdown(); } catch { }
-                    try { LocalOcr.KillServer(); } catch { }
                 });
                 t.IsBackground = true;
                 t.Start();
-                t.Join(2000);
+                t.Join(7000);
             }
             catch { }
 
@@ -305,7 +304,8 @@ namespace SnapLite
                 {
                     if (e.Button != MouseButtons.Left) return;
                     // 双击会被系统拆成两次单击，用时间闸挡掉第二次
-                    if ((DateTime.Now - _lastTrayClick).TotalMilliseconds < 450) return;
+                    int guardMs = Math.Max(450, SystemInformation.DoubleClickTime + 50);
+                    if ((DateTime.Now - _lastTrayClick).TotalMilliseconds < guardMs) return;
                     _lastTrayClick = DateTime.Now;
                     DoShot();
                 }
@@ -377,37 +377,41 @@ namespace SnapLite
         static Bitmap RenderText(string text)
         {
             float s = Program.Scale;
-            var font = new Font("Microsoft YaHei UI", 11f);
-            int maxW = (int)(600 * s);
-            var lines = text.Replace("\r\n", "\n").Split('\n');
-            var bmp = new Bitmap(10, 10);
-            var g = Graphics.FromImage(bmp);
-            int w = 0, h = 0;
-            foreach (var ln in lines)
+            using (var font = new Font("Microsoft YaHei UI", 11f))
             {
-                var sz = g.MeasureString(ln.Length == 0 ? " " : ln, font);
-                if (sz.Width > maxW) w = maxW; else if (sz.Width > w) w = (int)sz.Width;
-                h += (int)sz.Height;
-            }
-            g.Dispose();
-            bmp.Dispose();
-
-            int pad = (int)(12 * s);
-            w += pad * 2;
-            h += pad * 2;
-            var outBmp = new Bitmap(Math.Max(w, 60), Math.Max(h, 40));
-            using (var g2 = Graphics.FromImage(outBmp))
-            {
-                g2.Clear(Color.White);
-                g2.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-                float y = pad;
-                foreach (var ln in lines)
+                int maxW = (int)(600 * s);
+                var lines = text.Replace("\r\n", "\n").Split('\n');
+                int w = 0, h = 0;
+                var measured = new List<SizeF>();
+                using (var bmp = new Bitmap(10, 10))
+                using (var g = Graphics.FromImage(bmp))
                 {
-                    g2.DrawString(ln, font, Brushes.Black, new RectangleF(pad, y, outBmp.Width - pad * 2, font.Height * 2));
-                    y += font.Height;
+                    // MeasureString 在给定 maxW 时会计算自动换行后的实际高度。
+                    foreach (var ln in lines)
+                    {
+                        var sz = g.MeasureString(ln.Length == 0 ? " " : ln, font, maxW);
+                        measured.Add(sz);
+                        if ((int)Math.Ceiling(sz.Width) > w) w = (int)Math.Ceiling(sz.Width);
+                        h += (int)Math.Ceiling(sz.Height);
+                    }
                 }
+
+                int pad = (int)(12 * s);
+                var outBmp = new Bitmap(Math.Max(w + pad * 2, 60), Math.Max(h + pad * 2, 40));
+                using (var g2 = Graphics.FromImage(outBmp))
+                {
+                    g2.Clear(Color.White);
+                    g2.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+                    float y = pad;
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        // 绘制框固定为 maxW，与测量时的换行宽度一致；高度按实际行数分配。
+                        g2.DrawString(lines[i], font, Brushes.Black, new RectangleF(pad, y, maxW, measured[i].Height + 2f));
+                        y += measured[i].Height;
+                    }
+                }
+                return outBmp;
             }
-            return outBmp;
         }
     }
 
@@ -891,7 +895,9 @@ namespace SnapLite
                         {
                             var pts = new Point[path.Count];
                             for (int i = 0; i < path.Count; i++) pts[i] = path[i];
-                            if (pts.Length == 1) g.FillEllipse(new SolidBrush(curColor), pts[0].X - lineW / 2f, pts[0].Y - lineW / 2f, lineW, lineW);
+                            if (pts.Length == 1)
+                                using (var dot = new SolidBrush(curColor))
+                                    g.FillEllipse(dot, pts[0].X - lineW / 2f, pts[0].Y - lineW / 2f, lineW, lineW);
                             else g.DrawLines(p, pts);
                         }
                         break;
@@ -1673,6 +1679,7 @@ namespace SnapLite
             menuHover = -1;
             if (idx == 0) CopySel();
             else if (idx == 1) CopyAll();
+            else if (idx == 2) { Close(); return; }
             Invalidate();
         }
 
@@ -2042,4 +2049,3 @@ namespace SnapLite
 
     #endregion
 }
-

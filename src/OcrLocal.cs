@@ -5,7 +5,9 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.IO.Compression;
 using System.Net;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -25,13 +27,110 @@ namespace SnapLite
     static class LocalOcr
     {
         public const int Port = 57321;
-        const string Root = @"C:\Users\ThinkPad\AppData\Local\Programs\OcrEngine";
+        const string BundleResourceName = "SnapLite.OcrRuntime";
+        const string BundleRevision = "1";
+        const string ReadyMarker = ".ready";
 
         static readonly object _lock = new object();
+        static readonly object _extractLock = new object();
         static DateTime _lastTry = DateTime.MinValue;
         static bool _up;
+        static volatile bool _releasedByUser;
+        static string _root;
+        static int _launchedPid;
 
         static string BaseUrl { get { return "http://127.0.0.1:" + Port; } }
+
+        static bool HasEmbeddedRuntime()
+        {
+            try
+            {
+                foreach (var n in typeof(LocalOcr).Assembly.GetManifestResourceNames())
+                    if (n == BundleResourceName) return true;
+            }
+            catch { }
+            return false;
+        }
+
+        // 源码版使用项目目录下的 ocr；单文件版使用内嵌运行时，首次识别时解压到本地应用数据目录。
+        static string RuntimeRootPath()
+        {
+            if (HasEmbeddedRuntime())
+            {
+                string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                return Path.Combine(Path.Combine(local, "SnapLite"), "ocr-runtime-" + BundleRevision);
+            }
+            string exe = "";
+            try { exe = typeof(LocalOcr).Assembly.Location; } catch { }
+            string dir = string.IsNullOrEmpty(exe) ? AppDomain.CurrentDomain.BaseDirectory : Path.GetDirectoryName(exe);
+            return Path.Combine(dir, "ocr");
+        }
+
+        static string EnsureRuntimeRoot()
+        {
+            if (_root != null && Directory.Exists(_root)) return _root;
+            string root = RuntimeRootPath();
+            if (!HasEmbeddedRuntime())
+            {
+                _root = root;
+                return root;
+            }
+
+            lock (_extractLock)
+            {
+                if (_root != null && Directory.Exists(_root)) return _root;
+                string ready = Path.Combine(root, ReadyMarker);
+                if (File.Exists(ready) && File.ReadAllText(ready).Trim() == BundleRevision
+                    && File.Exists(Path.Combine(root, "server.py"))
+                    && File.Exists(Path.Combine(root, @"python\pythonw.exe")))
+                {
+                    _root = root;
+                    return root;
+                }
+
+                string parent = Path.GetDirectoryName(root);
+                Directory.CreateDirectory(parent);
+                string temp = root + ".tmp-" + Process.GetCurrentProcess().Id + "-" + Guid.NewGuid().ToString("N");
+                Directory.CreateDirectory(temp);
+                try
+                {
+                    using (var stream = typeof(LocalOcr).Assembly.GetManifestResourceStream(BundleResourceName))
+                    {
+                        if (stream == null) throw new InvalidDataException("缺少内嵌 OCR 运行时");
+                        using (var archive = new ZipArchive(stream, ZipArchiveMode.Read))
+                        {
+                            string tempPrefix = Path.GetFullPath(temp) + Path.DirectorySeparatorChar;
+                            foreach (var entry in archive.Entries)
+                            {
+                                string relative = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
+                                string full = Path.GetFullPath(Path.Combine(temp, relative));
+                                if (!full.StartsWith(tempPrefix, StringComparison.OrdinalIgnoreCase))
+                                    throw new InvalidDataException("OCR 运行时压缩包路径无效");
+                                if (entry.Name.Length == 0)
+                                {
+                                    Directory.CreateDirectory(full);
+                                    continue;
+                                }
+                                Directory.CreateDirectory(Path.GetDirectoryName(full));
+                                using (var input = entry.Open())
+                                using (var output = File.Create(full))
+                                    input.CopyTo(output, 1024 * 1024);
+                            }
+                        }
+                    }
+                    File.WriteAllText(Path.Combine(temp, ReadyMarker), BundleRevision);
+                    if (Directory.Exists(root)) Directory.Delete(root, true);
+                    Directory.Move(temp, root);
+                    _root = root;
+                    return root;
+                }
+                catch
+                {
+                    try { if (Directory.Exists(temp)) Directory.Delete(temp, true); } catch { }
+                    throw;
+                }
+            }
+        }
 
         static string Get(string url, int timeoutMs)
         {
@@ -73,38 +172,60 @@ namespace SnapLite
             return Ping(timeoutMs);
         }
 
-        static void StartServerProcess()
+        static bool StartServerProcess()
         {
-            string pyw = Path.Combine(Root, @"venv\Scripts\pythonw.exe");
-            string script = Path.Combine(Root, "server.py");
-            if (!File.Exists(pyw) || !File.Exists(script)) return;
+            string root = EnsureRuntimeRoot();
+            string pyw = Path.Combine(root, @"python\pythonw.exe");
+            string script = Path.Combine(root, "server.py");
+            if (!File.Exists(pyw) || !File.Exists(script)) return false;
             var psi = new ProcessStartInfo(pyw, "\"" + script + "\"");
-            psi.WorkingDirectory = Root;
+            psi.WorkingDirectory = root;
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
             psi.WindowStyle = ProcessWindowStyle.Hidden;
-            Process.Start(psi);
+            var p = Process.Start(psi);
+            if (p == null) return false;
+            _launchedPid = p.Id;
+            p.Dispose();
+            return true;
         }
 
-        /// <summary>确保服务可用；必要时拉起常驻进程并等待模型加载</summary>
+        /// <summary>确保服务可用；仅由首次识别调用，会解除此前的“释放”状态。</summary>
         public static bool EnsureRunning()
         {
-            if (_up && Ping(400)) return true;
             lock (_lock)
             {
-                if (Ping(400)) { _up = true; return true; }
-                if ((DateTime.Now - _lastTry).TotalSeconds > 20)
-                {
-                    _lastTry = DateTime.Now;
-                    try { StartServerProcess(); } catch { }
-                }
-                for (int i = 0; i < 80; i++)
-                {
-                    if (Ping(300)) { _up = true; return true; }
-                    Thread.Sleep(250);
-                }
-                return false;
+                _releasedByUser = false;
+                return EnsureRunningCore();
             }
+        }
+
+        /// <summary>后台预热；用户已主动释放时不再把服务拉起。</summary>
+        public static bool WarmIfAllowed()
+        {
+            lock (_lock)
+            {
+                if (_releasedByUser) return false;
+                return EnsureRunningCore();
+            }
+        }
+
+        static bool EnsureRunningCore()
+        {
+            if (_up && Ping(400)) return true;
+            if (Ping(400)) { _up = true; return true; }
+            // 失败后 20 秒内不重复拉起，但立即返回，不再空等几十秒。
+            if ((DateTime.Now - _lastTry).TotalSeconds <= 20) return false;
+            _lastTry = DateTime.Now;
+            bool started = false;
+            try { started = StartServerProcess(); } catch { }
+            if (!started) return false;
+            for (int i = 0; i < 80; i++)
+            {
+                if (Ping(300)) { _up = true; return true; }
+                Thread.Sleep(250);
+            }
+            return false;
         }
 
         /// <summary>识别整张图，返回带原图坐标的词条；失败返回 null</summary>
@@ -201,45 +322,59 @@ namespace SnapLite
         /// <summary>关闭常驻服务，释放内存；下次识别会自动重新拉起</summary>
         public static bool Shutdown()
         {
-            _up = false;
-            try
+            _releasedByUser = true;
+            lock (_lock)
             {
-                Get(BaseUrl + "/shutdown", 1500);
-                return true;
+                _lastTry = DateTime.MinValue;
+                _up = false;
+                bool responded = false;
+                try { Get(BaseUrl + "/shutdown", 1000); responded = true; } catch { }
+                if (responded)
+                {
+                    // 等端口真正关闭；通常几十毫秒内完成。
+                    for (int i = 0; i < 30; i++)
+                    {
+                        if (!Ping(80)) return true;
+                        Thread.Sleep(50);
+                    }
+                }
+                bool killed = KillServer();
+                return responded || killed;
             }
-            catch { return false; }
         }
 
-        /// <summary>兜底：优雅关闭没生效时，结束监听本端口的 OcrEngine 自带 pythonw 进程</summary>
-        public static void KillServer()
+        /// <summary>兜底：按运行时路径精确结束本项目的 pythonw 进程，并等它退出。</summary>
+        public static bool KillServer()
         {
+            bool killed = false;
             try
             {
-                if (!Ping(600)) return;
-
-                bool listening = false;
-                foreach (var ep in System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners())
-                {
-                    if (ep.Port == Port) { listening = true; break; }
-                }
-                if (!listening) return;
-
+                string prefix = RuntimeRootPath().TrimEnd('\\') + "\\";
                 foreach (var p in Process.GetProcessesByName("pythonw"))
                 {
                     try
                     {
-                        if (p.MainModule != null &&
-                            p.MainModule.FileName.IndexOf("OcrEngine", StringComparison.OrdinalIgnoreCase) >= 0)
+                        bool ours = p.Id == _launchedPid;
+                        if (!ours)
+                        {
+                            try { ours = p.MainModule.FileName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase); }
+                            catch { }
+                        }
+                        if (ours)
                         {
                             p.Kill();
                             p.WaitForExit(1000);
+                            killed = true;
+                            if (p.Id == _launchedPid) _launchedPid = 0;
                         }
                     }
                     catch { }
+                    finally { try { p.Dispose(); } catch { } }
                 }
                 _up = false;
             }
             catch { }
+            return killed;
         }
     }
 }

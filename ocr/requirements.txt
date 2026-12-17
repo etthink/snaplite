@@ -1,0 +1,6 @@
+# SnapLite 离线 OCR 运行时（Windows x64 / Python 3.14）实际使用的版本
+rapidocr==3.10.1
+onnxruntime==1.32.0
+opencv-python-headless==5.1.0.95
+numpy==2.5.5
+Pillow==13.0.0
