@@ -27,7 +27,13 @@ namespace SnapLite
         Color color=Color.Red;
         Rectangle selection,hover,before;
         Point start,current;
-        bool selecting,dragging,disposed,busy;
+        bool selecting,dragging,disposed;
+        readonly CropTextSelection textSelection=new CropTextSelection();
+        bool selectingText,recognizing,recognitionPending;
+        int ocrVersion,readyVersion=-1,copyWhenReady=-1;
+        List<OcrItem> recognizedItems;
+        Rectangle textCopyBar;
+        bool pressingTextCopy;
         int resize;
         Mark preview;
         List<Point> points;
@@ -51,7 +57,7 @@ namespace SnapLite
             status=new ToolStripLabel{ForeColor=Color.DimGray};status.TextChanged+=(a,b)=>Invalidate();
             Controls.Add(bar);
             MouseDown+=Down;MouseMove+=OnPointerMove;MouseUp+=Up;
-            MouseDoubleClick+=(a,b)=>{if(b.Button==MouseButtons.Left&&tool==Tool.Select&&selection.Contains(b.Location))CopySelection();};
+            MouseDoubleClick+=(a,b)=>{if(b.Button==MouseButtons.Left&&tool==Tool.Select&&selection.Contains(b.Location)&&TextHit(b.Location)<0&&!textCopyBar.Contains(b.Location))CopySelection();};
             KeyDown+=KeyPressed;
             Shown+=(s,e)=>{current=PointToClient(Cursor.Position);UpdateHover();Activate();Invalidate();};
         }
@@ -66,7 +72,7 @@ namespace SnapLite
         {
             var b=new ToolStripButton{ToolTipText=name,AccessibleName=name,DisplayStyle=ToolStripItemDisplayStyle.Image,ImageScaling=ToolStripItemImageScaling.None,AutoSize=false,Margin=new Padding(0),AutoToolTip=false,CheckOnClick=false,Checked=kind==Tool.Select,Tag=kind};
             iconNames.Add(b,name);
-            b.Click+=(s,e)=>{CommitText();tool=kind;foreach(ToolStripItem item in bar.Items)if(item is ToolStripButton btn&&btn.Tag is Tool t)btn.Checked=t==kind;toolbarScale=0;LayoutBar();Cursor=kind==Tool.Text?Cursors.IBeam:Cursors.Cross;};
+            b.Click+=(s,e)=>{CommitText();textSelection.ClearSelection();textCopyBar=Rectangle.Empty;tool=kind;foreach(ToolStripItem item in bar.Items)if(item is ToolStripButton btn&&btn.Tag is Tool t)btn.Checked=t==kind;toolbarScale=0;LayoutBar();Cursor=kind==Tool.Select?SelectCursor(PointToClient(Cursor.Position)):kind==Tool.Text?Cursors.IBeam:Cursors.Cross;Invalidate();};
             bar.Items.Add(b);
         }
         void ChooseColor(){using(var dlg=new ColorDialog{Color=color})if(dlg.ShowDialog(this)==DialogResult.OK){color=dlg.Color;toolbarScale=0;LayoutBar();}}
@@ -122,7 +128,7 @@ namespace SnapLite
         {
             selection=Rectangle.Intersect(ScreenRect,r);
             if(selection.Width<3||selection.Height<3)selection=Rectangle.Empty;
-            LayoutBar();Invalidate();
+            LayoutBar();RequestRecognition();Invalidate();
         }
         int Edge(Point p)
         {
@@ -134,18 +140,102 @@ namespace SnapLite
             if(Math.Abs(p.Y-selection.Top)<=hit)e|=4;else if(Math.Abs(p.Y-selection.Bottom)<=hit)e|=8;
             return e;
         }
+        PointF CropPoint(Point p)=>new PointF(p.X-selection.X,p.Y-selection.Y);
+        int TextHit(Point p)=>selection.Contains(p)&&readyVersion==ocrVersion?textSelection.Hit(CropPoint(p)):-1;
+        Cursor SelectCursor(Point p)
+        {
+            if(textCopyBar.Contains(p))return Cursors.Hand;
+            int edge=Edge(p);
+            if(edge!=0)return edge==5||edge==10?Cursors.SizeNWSE:edge==6||edge==9?Cursors.SizeNESW:(edge&3)!=0?Cursors.SizeWE:Cursors.SizeNS;
+            if(!selection.Contains(p))return Cursors.Cross;
+            return TextHit(p)>=0?Cursors.IBeam:Cursors.SizeAll;
+        }
+        void InvalidateRecognition()
+        {
+            ocrVersion++;readyVersion=-1;copyWhenReady=-1;recognitionPending=false;
+            recognizedItems=null;textSelection.Reset();textCopyBar=Rectangle.Empty;
+            status.Text="";
+        }
+        void RequestRecognition()
+        {
+            InvalidateRecognition();
+            if(selection.IsEmpty||selection.Width<8||selection.Height<8)return;
+            recognitionPending=true;status.Text="识别中";
+            RunRecognition();
+        }
+        async void RunRecognition()
+        {
+            if(recognizing||disposed)return;
+            recognizing=true;
+            try
+            {
+                while(recognitionPending&&!disposed)
+                {
+                    recognitionPending=false;int version=ocrVersion;
+                    var bitmap=RenderSelection();
+                    if(bitmap==null)continue;
+                    try
+                    {
+                        var items=await Task.Run(()=>{using(bitmap){ExportSignature.MaskSignatureForOcr(bitmap);int ms;string err;
+                            var result=LocalOcr.RecognizeItems(bitmap,out ms,out err);if(result==null)throw new InvalidOperationException(err);return result;}});
+                        if(disposed||version!=ocrVersion)continue;
+                        recognizedItems=items;textSelection.SetItems(items);readyVersion=version;
+                        status.Text=items.Count==0?"无文字":"";
+                        if(tool==Tool.Select&&!dragging&&!selecting&&!selectingText)Cursor=SelectCursor(PointToClient(Cursor.Position));
+                        if(copyWhenReady==version){copyWhenReady=-1;CopyRecognizedText();}
+                        Invalidate();
+                    }
+                    catch(Exception ex){Log.Write(ex.ToString());if(!disposed&&version==ocrVersion){status.Text="识别失败";copyWhenReady=-1;}}
+                }
+            }
+            finally{recognizing=false;}
+        }
+        void CopyRecognizedText()
+        {
+            string text=textSelection.Selected?textSelection.Text():textSelection.AllText;
+            if(text.Length==0){status.Text="无文字";return;}
+            try{Clipboard.SetText(text);textSelection.ClearSelection();textCopyBar=Rectangle.Empty;status.Text="已复制文字";Invalidate();}
+            catch(Exception ex){status.Text="复制失败";Log.Write(ex.ToString());}
+        }
+        void LayoutTextCopy()
+        {
+            textCopyBar=Rectangle.Empty;
+            if(!textSelection.Selected)return;
+            RectangleF bounds=RectangleF.Empty;
+            for(int i=Math.Min(textSelection.Anchor,textSelection.End);i<=Math.Max(textSelection.Anchor,textSelection.End);i++)
+            {
+                var r=textSelection.Cells[i].Rect;if(!r.IsEmpty)bounds=bounds.IsEmpty?r:RectangleF.Union(bounds,r);
+            }
+            if(bounds.IsEmpty)return;
+            float dpi=UiStyle.Scale(PointToScreen(selection.Location));
+            int w=UiStyle.Px(76,dpi),h=UiStyle.Px(28,dpi),gap=UiStyle.Px(5,dpi);
+            if(selection.Width<w||selection.Height<h)return;
+            int x=Math.Max(selection.Left,Math.Min(selection.Right-w,selection.X+(int)bounds.Right-w));
+            int y=selection.Y+(int)Math.Ceiling(bounds.Bottom)+gap;
+            if(y+h>selection.Bottom)y=selection.Y+(int)bounds.Top-h-gap;
+            if(y<selection.Top)return;
+            textCopyBar=new Rectangle(x,y,w,h);
+        }
         void Down(object sender,MouseEventArgs e)
         {
             if(e.Button==MouseButtons.Right){Close();return;}
-            if(e.Button!=MouseButtons.Left||busy)return;
+            if(e.Button!=MouseButtons.Left)return;
             CommitText();start=current=Clamp(e.Location,ScreenRect);
             if(selection.IsEmpty)
             {selecting=true;Capture=true;Invalidate();return;}
             if(tool==Tool.Select)
             {
+                if(textCopyBar.Contains(e.Location)){pressingTextCopy=true;Capture=true;return;}
+                textCopyBar=Rectangle.Empty;
                 resize=Edge(e.Location);before=selection;
-                if(resize!=0||selection.Contains(e.Location)){dragging=true;Capture=true;LayoutBar();return;}
-                marks.Clear();selection=Rectangle.Empty;selecting=true;Capture=true;LayoutBar();Invalidate();return;
+                int hit=resize==0?TextHit(e.Location):-1;
+                if(hit>=0)
+                {
+                    textSelection.Anchor=textSelection.End=hit;selectingText=true;Cursor=Cursors.IBeam;Capture=true;Invalidate();return;
+                }
+                textSelection.ClearSelection();
+                if(resize!=0||selection.Contains(e.Location)){InvalidateRecognition();dragging=true;Capture=true;LayoutBar();Invalidate();return;}
+                InvalidateRecognition();marks.Clear();selection=Rectangle.Empty;selecting=true;Capture=true;LayoutBar();Invalidate();return;
             }
             if(!selection.Contains(e.Location))return;
             start=current=Clamp(e.Location,selection);
@@ -158,6 +248,8 @@ namespace SnapLite
         {
             current=Clamp(e.Location,ScreenRect);
             if(selecting){Invalidate();return;}
+            if(pressingTextCopy){Cursor=Cursors.Hand;return;}
+            if(selectingText){int hit=textSelection.Nearest(CropPoint(current));if(hit>=0)textSelection.End=hit;Cursor=Cursors.IBeam;Invalidate();return;}
             if(dragging)
             {
                 int dx=current.X-start.X,dy=current.Y-start.Y;
@@ -185,13 +277,14 @@ namespace SnapLite
             if(selection.IsEmpty){UpdateHover();Invalidate();}
             else if(tool==Tool.Select)
             {
-                int edge=Edge(e.Location);
-                Cursor=edge==5||edge==10?Cursors.SizeNWSE:edge==6||edge==9?Cursors.SizeNESW:(edge&3)!=0?Cursors.SizeWE:(edge&12)!=0?Cursors.SizeNS:selection.Contains(e.Location)?Cursors.SizeAll:Cursors.Cross;
+                Cursor=SelectCursor(e.Location);
             }
         }
         void Up(object sender,MouseEventArgs e)
         {
             if(e.Button!=MouseButtons.Left)return;
+            if(pressingTextCopy){pressingTextCopy=false;Capture=false;if(textCopyBar.Contains(e.Location))CopyRecognizedText();Cursor=SelectCursor(e.Location);return;}
+            if(selectingText){selectingText=false;Capture=false;int hit=textSelection.Nearest(CropPoint(e.Location));if(hit>=0)textSelection.End=hit;LayoutTextCopy();Invalidate();return;}
             if(selecting)
             {
                 selecting=false;Capture=false;
@@ -207,11 +300,11 @@ namespace SnapLite
                     int dx=selection.X-before.X,dy=selection.Y-before.Y;
                     foreach(var m in marks){m.A.Offset(dx,dy);m.B.Offset(dx,dy);if(m.Points!=null)for(int i=0;i<m.Points.Length;i++)m.Points[i].Offset(dx,dy);}
                 }
-                LayoutBar();Invalidate();return;
+                LayoutBar();RequestRecognition();Invalidate();return;
             }
             if(preview!=null)
             {
-                OnPointerMove(sender,e);marks.Add(preview);preview=null;Capture=false;Invalidate();
+                OnPointerMove(sender,e);marks.Add(preview);preview=null;Capture=false;RequestRecognition();Invalidate();
             }
         }
         void BeginText(Point p)
@@ -221,14 +314,14 @@ namespace SnapLite
             Controls.Add(input);input.BringToFront();input.Focus();
         }
         void RemoveText(){if(input==null)return;var old=input;input=null;Controls.Remove(old);old.Dispose();Focus();Invalidate();}
-        void CommitText(){if(input==null)return;string text=input.Text;if(text.Length>0)marks.Add(new Mark{Kind=Tool.Text,Color=color,A=textAt,Text=text});RemoveText();}
-        void Undo(){if(marks.Count>0){marks.RemoveAt(marks.Count-1);Invalidate();}}
+        void CommitText(){if(input==null)return;string text=input.Text;if(text.Length>0){marks.Add(new Mark{Kind=Tool.Text,Color=color,A=textAt,Text=text});RemoveText();RequestRecognition();}else RemoveText();}
+        void Undo(){if(marks.Count>0){marks.RemoveAt(marks.Count-1);RequestRecognition();Invalidate();}}
         void KeyPressed(object s,KeyEventArgs e)
         {
             if(input!=null)return;
             if(e.KeyCode==Keys.Escape){Close();return;}
             if(e.KeyCode==Keys.Enter){if(selection.IsEmpty)SetSelection(ScreenRect);else CopySelection();e.SuppressKeyPress=true;}
-            else if(e.Control&&e.KeyCode==Keys.C){CopySelection();e.SuppressKeyPress=true;}
+            else if(e.Control&&e.KeyCode==Keys.C){if(!e.Shift&&tool==Tool.Select&&textSelection.Selected)CopyRecognizedText();else CopySelection();e.SuppressKeyPress=true;}
             else if(e.Control&&e.KeyCode==Keys.S){SaveSelection();e.SuppressKeyPress=true;}
             else if(e.Control&&e.KeyCode==Keys.T){PinSelection();e.SuppressKeyPress=true;}
             else if(e.Control&&e.KeyCode==Keys.Z){Undo();e.SuppressKeyPress=true;}
@@ -297,19 +390,12 @@ namespace SnapLite
             try{using(var bmp=RenderSelection())if(ImageOutput.SaveWithDialog(this,bmp))Close();}
             catch(Exception ex){status.Text="保存失败";Log.Write(ex.ToString());}
         }
-        async void CopyText()
+        void CopyText()
         {
-            if(selection.IsEmpty||busy)return;CommitText();busy=true;status.Text="识别中";LayoutBar();
-            var bitmap=RenderSelection();
-            try
-            {
-                string text=await Task.Run(()=>{using(bitmap){int ms;string err;var items=LocalOcr.RecognizeItems(bitmap,out ms,out err);if(items==null)throw new InvalidOperationException(err);return OcrTextLayout.JoinLines(items);}});
-                if(disposed)return;
-                if(text.Length==0){status.Text="无文字";return;}
-                Clipboard.SetText(text);status.Text="已复制";LayoutBar();
-            }
-            catch(Exception ex){Log.Write(ex.ToString());if(!disposed)status.Text="识别失败";}
-            finally{busy=false;}
+            if(selection.IsEmpty)return;CommitText();
+            if(readyVersion==ocrVersion){CopyRecognizedText();return;}
+            if(!recognizing&&!recognitionPending)RequestRecognition();
+            copyWhenReady=ocrVersion;
         }
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -320,7 +406,7 @@ namespace SnapLite
             {
                 g.DrawImage(desktop,r,r,GraphicsUnit.Pixel);
                 var save=g.Save();g.SetClip(r);
-                foreach(var m in marks)DrawMark(g,m,false);if(preview!=null)DrawMark(g,preview,true);g.Restore(save);
+                foreach(var m in marks)DrawMark(g,m,false);if(preview!=null)DrawMark(g,preview,true);if(tool==Tool.Select&&!dragging&&!selecting)textSelection.Draw(g,selection.Location);g.Restore(save);
                 float dpi=UiStyle.Scale(PointToScreen(new Point(r.Right-1,r.Bottom-1)));
                 using(var p=new Pen(UiStyle.Blue,Math.Max(1,1.15f*dpi)))g.DrawRectangle(p,r);
                 string label=r.Width+" × "+r.Height+(string.IsNullOrEmpty(status.Text)?"":"  ·  "+status.Text);
@@ -338,6 +424,7 @@ namespace SnapLite
                     {int d=UiStyle.Px(6,dpi);var handle=new Rectangle(p.X-d/2,p.Y-d/2,d,d);g.FillRectangle(Brushes.White,handle);using(var pen=new Pen(UiStyle.Blue,Math.Max(1,dpi)))g.DrawRectangle(pen,handle);}
             }
             if(selection.IsEmpty)Magnifier(g);
+            if(tool==Tool.Select&&!textCopyBar.IsEmpty){UiStyle.Panel(g,textCopyBar,Color.White,UiStyle.Scale(PointToScreen(textCopyBar.Location)));TextRenderer.DrawText(g,"复制文字",Font,textCopyBar,UiStyle.Blue,TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter|TextFormatFlags.NoPadding);}
             if(bar.Visible){var shadow=bar.Bounds;shadow.Offset(0,UiStyle.Px(2,toolbarScale));using(var path=UiStyle.Round(shadow,7*toolbarScale))using(var brush=new SolidBrush(Color.FromArgb(35,0,0,0)))g.FillPath(brush,path);}
         }
         void Magnifier(Graphics g)
@@ -373,18 +460,54 @@ namespace SnapLite
                     foreach(var item in overlay.iconNames.Keys)if(item.Image==null||item.Image.Width!=UiStyle.Px(20,factor)||item.Width!=UiStyle.Px(32,factor))dpiOk=false;
                 }
                 overlay.LayoutBar();
+                // Wait for the automatic recognition triggered by the actual frame selection, before pinning.
+                var timer=System.Diagnostics.Stopwatch.StartNew();
+                while(overlay.readyVersion!=overlay.ocrVersion&&timer.ElapsedMilliseconds<12000)
+                {Application.DoEvents();System.Threading.Thread.Sleep(15);}
+                var items=overlay.recognizedItems;
+                if(items==null)throw new InvalidOperationException("Automatic crop OCR did not complete");
+                int index=overlay.textSelection.Cells.FindIndex(c=>c.Text=="S"&&!c.Rect.IsEmpty);
+                if(index<0||index+3>=overlay.textSelection.Cells.Count)throw new InvalidOperationException("No automatic crop character hit");
+                Point Center(int n){var r=overlay.textSelection.Cells[n].Rect;return new Point(overlay.selection.X+(int)(r.X+r.Width/2),overlay.selection.Y+(int)(r.Y+r.Height/2));}
+                var first=Center(index);var last=Center(index+3);
+                overlay.OnPointerMove(null,new MouseEventArgs(MouseButtons.None,0,first.X,first.Y,0));
+                bool cursorText=overlay.Cursor==Cursors.IBeam;
+                overlay.Down(null,new MouseEventArgs(MouseButtons.Left,1,first.X,first.Y,0));
+                overlay.Up(null,new MouseEventArgs(MouseButtons.Left,1,first.X,first.Y,0));
+                bool single=overlay.textSelection.Text()=="S";
+                overlay.textCopyBar=Rectangle.Empty;
+                overlay.Down(null,new MouseEventArgs(MouseButtons.Left,1,first.X,first.Y,0));
+                overlay.OnPointerMove(null,new MouseEventArgs(MouseButtons.Left,0,last.X,last.Y,0));
+                overlay.Up(null,new MouseEventArgs(MouseButtons.Left,1,last.X,last.Y,0));
+                bool range=overlay.textSelection.Text()=="Snap";
+                overlay.CopyRecognizedText();bool textCopied=Clipboard.GetText()=="Snap";
+                var empty=new Point(overlay.selection.Right-30,overlay.selection.Bottom-30);
+                overlay.OnPointerMove(null,new MouseEventArgs(MouseButtons.None,0,empty.X,empty.Y,0));
+                bool cursorMove=overlay.Cursor==Cursors.SizeAll;
+                var edge=new Point(overlay.selection.Right-1,overlay.selection.Top+45);
+                overlay.OnPointerMove(null,new MouseEventArgs(MouseButtons.None,0,edge.X,edge.Y,0));
+                bool cursorEdge=overlay.Cursor==Cursors.SizeWE;
+                overlay.Down(null,new MouseEventArgs(MouseButtons.Left,1,empty.X,empty.Y,0));
+                bool moveStarted=overlay.dragging&&!overlay.selectingText;
+                overlay.OnPointerMove(null,new MouseEventArgs(MouseButtons.Left,0,empty.X+6,empty.Y+3,0));
+                overlay.Up(null,new MouseEventArgs(MouseButtons.Left,1,empty.X+6,empty.Y+3,0));
+                bool moved=overlay.selection.X==chosen.X+6&&overlay.selection.Y==chosen.Y+3;
+                timer.Restart();
+                while(overlay.readyVersion!=overlay.ocrVersion&&timer.ElapsedMilliseconds<12000)
+                {Application.DoEvents();System.Threading.Thread.Sleep(15);}
+                bool refreshed=overlay.readyVersion==overlay.ocrVersion;
+                items=overlay.recognizedItems??items;
+                bool automatic=cursorText&&single&&range&&textCopied&&cursorMove&&cursorEdge&&moveStarted&&moved&&refreshed;
                 using(var crop=overlay.RenderSelection())
                 {
-                    int ms;string err;var items=LocalOcr.RecognizeItems(crop,out ms,out err);
-                    if(items==null)throw new InvalidOperationException(err);
                     using(var pin=overlay.CreatePin(false))
                     {
                         pin.Show();bool copied=pin.TestSelectionCopy(items,out string actual);
                         detail="overlay_retained="+selected+"\ncrop_width="+crop.Width+"\npin_visible="+pin.Visible+"\nselected_text="+actual+"\nclipboard_selection="+copied+"\nselection_repeated=True\ndpi_icon_scaling="+dpiOk;
                         bool exportOk=ExportSignature.SmokeTest();
                         bool menuOk=PinWindow.TestImageMenu(out string menuDetails);
-                        detail+="\nexport_signature_and_formats="+exportOk+"\npin_menu_and_image_output="+menuOk+"\n"+menuDetails;
-                        return selected&&pin.Visible&&copied&&dpiOk&&exportOk&&menuOk;
+                        detail+="\nauto_crop_ocr="+automatic+"\ncrop_text_cursor="+cursorText+"\ncrop_single_character="+single+"\ncrop_drag_text="+range+"\ncrop_text_clipboard="+textCopied+"\ncrop_move_cursor="+cursorMove+"\ncrop_resize_cursor="+cursorEdge+"\ncrop_moved="+moved+"\ncrop_ocr_refreshed="+refreshed+"\nexport_signature_and_formats="+exportOk+"\npin_menu_and_image_output="+menuOk+"\n"+menuDetails;
+                        return selected&&pin.Visible&&copied&&dpiOk&&automatic&&exportOk&&menuOk;
                     }
                 }
             }
@@ -393,7 +516,7 @@ namespace SnapLite
         {
             bool release=disposing&&!disposed;if(release)disposed=true;
             if(release)foreach(var item in iconNames.Keys){var bitmap=item.Image;item.Image=null;bitmap?.Dispose();}
-            if(release)status.Dispose();
+            if(release){recognitionPending=false;ocrVersion++;status.Dispose();}
             base.Dispose(disposing);if(release)desktop.Dispose();
         }
     }

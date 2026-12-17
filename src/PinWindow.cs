@@ -40,7 +40,7 @@ namespace SnapLite
             if(at.HasValue)Location=new Point(Math.Max(screen.Left,Math.Min(screen.Right-Width,at.Value.X)),Math.Max(screen.Top,Math.Min(screen.Bottom-Height,at.Value.Y)));
             menu=new ContextMenuStrip{ShowImageMargin=true,ShowCheckMargin=false,Renderer=new UiStyle.MenuRenderer(),
                 BackColor=Color.White,ForeColor=UiStyle.Ink,Padding=new Padding(4)};
-            copyImageItem=MenuItem("复制图片","",CopyImage);
+            copyImageItem=MenuItem("复制图片","Ctrl+Shift+C",CopyImage);
             saveItem=MenuItem("保存图片","Ctrl+S",()=>Defer(SaveImage));
             copySelectedItem=MenuItem("复制选中文字","Ctrl+C",CopySelection);
             copyAllItem=MenuItem("复制全部文字","Shift+C",CopyAll);
@@ -51,7 +51,7 @@ namespace SnapLite
             {
                 copySelectedItem.Enabled=anchor>=0&&end>=0;
                 copyAllItem.Enabled=allText.Length>0;
-                copyImageItem.ShortcutKeyDisplayString=copySelectedItem.Enabled?"":"Ctrl+C";
+                copyImageItem.ShortcutKeyDisplayString=copySelectedItem.Enabled?"Ctrl+Shift+C":"Ctrl+C";
                 ConfigureMenu(UiStyle.Scale(Cursor.Position));
             };
             ContextMenuStrip=menu;
@@ -130,7 +130,8 @@ namespace SnapLite
                 });
                 if(closed||IsDisposed)return;
                 SetItems(items);
-                tip=cells.Count==0?"未识别到文字":"拖选文字 · Alt 拖动贴图";
+                tip=cells.Count==0?"未识别到文字":"文字处选字 · 空白处移动";
+                if(!selecting&&!moving)Cursor=Hit(PointToClient(Cursor.Position))>=0?Cursors.IBeam:Cursors.SizeAll;
                 Invalidate();
                 ShowTip(tip);
             }
@@ -195,6 +196,7 @@ namespace SnapLite
         }
         protected override bool ProcessCmdKey(ref Message msg,Keys keyData)
         {
+            if(keyData==(Keys.Control|Keys.Shift|Keys.C)){CopyImage();return true;}
             if(keyData==(Keys.Control|Keys.C)){if(anchor>=0)CopySelection();else CopyImage();return true;}
             if(keyData==(Keys.Control|Keys.S)){Defer(SaveImage);return true;}
             if(keyData==(Keys.Shift|Keys.C)){CopyAll();return true;}
@@ -281,7 +283,7 @@ namespace SnapLite
         {
             if(anchor<0||end<0)return;int first=Math.Min(anchor,end),last=Math.Max(anchor,end);var text=new StringBuilder();
             for(int i=first;i<=last;i++){if(i>first&&cells[i].Line!=cells[i-1].Line)text.AppendLine();text.Append(cells[i].Text);}
-            try{if(text.Length>0){Clipboard.SetText(text.ToString());copyBar=Rectangle.Empty;ShowTip("已复制");}}catch(Exception ex){ShowTip("复制失败");Log.Write(ex.ToString());}
+            try{if(text.Length>0){Clipboard.SetText(text.ToString());copyBar=Rectangle.Empty;anchor=end=-1;ShowTip("已复制");}}catch(Exception ex){ShowTip("复制失败");Log.Write(ex.ToString());}
         }
         void CopyAll(){try{if(allText.Length>0)Clipboard.SetText(allText);}catch(Exception ex){MessageBox.Show(ex.Message);}}
         protected override void OnPaint(PaintEventArgs e)
@@ -344,6 +346,13 @@ namespace SnapLite
                                 }
                         }
                     }
+                    // Force image copy even after text selection; check both standard bitmap and PNG payload.
+                    pin.anchor=pin.end=0;
+                    Message msg=Message.Create(pin.Handle,0x0100,new IntPtr((int)Keys.C),IntPtr.Zero);
+                    Check("force_image_copy_shortcut",pin.ProcessCmdKey(ref msg,Keys.Control|Keys.Shift|Keys.C));
+                    Check("clipboard_png_present",Clipboard.GetDataObject().GetDataPresent("PNG",false));
+                    using(var lastCopy=Clipboard.GetImage())
+                    {if(lastCopy==null)Check("force_image_signature",false);else using(var bmp=new Bitmap(lastCopy))Check("force_image_signature",ExportSignature.HasSignature(bmp));}
                     string path=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"SnapLite-pin-"+Guid.NewGuid().ToString("N")+".png");
                     try
                     {

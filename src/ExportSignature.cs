@@ -12,9 +12,8 @@ namespace SnapLite
     // The bitmap logo is the user's original ETThink mark, resized for QR use.
     internal static class ExportSignature
     {
-        internal const string Website="www.etthink.com", Email="sf@etthink.com";
+        internal const string Website="www.etthink.com";
         internal const string Target="http://www.etthink.com/";
-        const string Logo="iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAMAAADXqc3KAAABCGlDQ1BJQ0MgUHJvZmlsZQAAeJxjYGA8wQAELAYMDLl5JUVB7k4KEZFRCuwPGBiBEAwSk4sLGHADoKpv1yBqL+viUYcLcKakFicD6Q9ArFIEtBxopAiQLZIOYWuA2EkQtg2IXV5SUAJkB4DYRSFBzkB2CpCtkY7ETkJiJxcUgdT3ANk2uTmlyQh3M/Ck5oUGA2kOIJZhKGYIYnBncAL5H6IkfxEDg8VXBgbmCQixpJkMDNtbGRgkbiHEVBYwMPC3MDBsO48QQ4RJQWJRIliIBYiZ0tIYGD4tZ2DgjWRgEL7AwMAVDQsIHG5TALvNnSEfCNMZchhSgSKeDHkMyQx6QJYRgwGDIYMZAKbWPz9HbOBQAAAAkFBMVEX//////v////7//v7//v3//vn+///+//3+/v/+/v7+/v39///8//79/v76//v+/fz8/fz8/Pf89uL86Lf44Kj31Yz0zoXp9fbh8s7j7tfb5era5KXN6LzE1eG+34mm1WzyvFfwqiitwJiUvF+Cs16AuSZ/uBR5sxbtohXtnRF7mqJXhqg/dJMuao8hXoMXVH7GISiXAAABXklEQVR42m1Sa5ODIAyMiFqftVjEqvgYB0V8/f9/d1Dbu3bm9lOyG5LMBoBfoKQVA3E9hBB8wodCjKJAAXzDT08Bbt+8rkO3YRR14gXeV5+SM2jHUbR1Erq/fIzLdWeVmMZpGpvE9/8GqGMphGiaZpjGCmL0ov1y2/ggiizLimZq4eRNR34stahoP8uOVg+SZ0++VFwdvG3p3Oe0kx3RQab5ZDnWbatF03UEwKGy76XMIYZS07vppMuujoVzKY3gv4RK0I4g28IR6aTUNeC7etXNvOi0g2AnXj7nRBvjYsaZ2mvRZiTUy2Cg8x1sHZms3Hk71YldMu1aNucYm30v8Q3U+hhEHakSUrjPZvQTDmbr8qgffGXoqgUK+BSwg/i+KnUoSI1wP69i6XYx8PXYFxbgAHJJwuQthDEwzlkYIRxm9OrZb+PdKDX/IdCORr5jIevjinEcXeA/uGH4kf0A2z0i2sR/DIcAAAAASUVORK5CYII=";
         static readonly string[] Rows={
             "0000000000000000000000000000000000000",
             "0000000000000000000000000000000000000",
@@ -55,14 +54,15 @@ namespace SnapLite
             "0000000000000000000000000000000000000"
         };
 
-        internal static Rectangle CardBounds(Size size)
+        internal static Rectangle CardBounds(Size size)=>CardBounds(size,false);
+        static Rectangle CardBounds(Size size,bool legacy)
         {
             int shortSide=Math.Min(size.Width,size.Height);
             if(shortSide<600)return Rectangle.Empty;
             // Integer pixel modules, never interpolate QR edges. At 600px the QR is 111px including quiet zone.
             int module=Math.Min(6,Math.Max(3,(shortSide+180)/300));
             int qr=37*module,pad=2*module,margin=Math.Min(18,Math.Max(8,shortSide/90));
-            int width=qr+pad*2,height=qr+pad*2+10*module;
+            int width=qr+pad*2,height=qr+pad*2+(legacy?10:6)*module;
             var r=new Rectangle(size.Width-margin-width,size.Height-margin-height,width,height);
             return r.Left<0||r.Top<0?Rectangle.Empty:r;
         }
@@ -72,7 +72,6 @@ namespace SnapLite
         {
             if(r.IsEmpty||!new Rectangle(Point.Empty,image.Size).Contains(r))return false;
             int high=0,medium=0,total=0;
-            int columns=(r.Width+1)/2,rows=(r.Height+1)/2;
             // Sample every pixel on a small region; avoid aliasing thin text/lines.
             for(int y=r.Top;y<r.Bottom-1;y++)
                 for(int x=r.Left;x<r.Right-1;x++)
@@ -90,9 +89,15 @@ namespace SnapLite
 
         // Identify our own QR at the expected position (including JPEG round trips).
         // Ignore the central logo and compare module centres, not exact compressed pixels.
-        internal static bool HasSignature(Bitmap image)
+        internal static bool HasSignature(Bitmap image)=>!ExistingSignatureBounds(image).IsEmpty;
+        static Rectangle ExistingSignatureBounds(Bitmap image)
         {
-            var card=CardBounds(image.Size);if(card.IsEmpty)return false;
+            var current=CardBounds(image.Size);if(Matches(image,current))return current;
+            var legacy=CardBounds(image.Size,true);return Matches(image,legacy)?legacy:Rectangle.Empty;
+        }
+        static bool Matches(Bitmap image,Rectangle card)
+        {
+            if(card.IsEmpty)return false;
             int m=card.Width/41,qx=card.X+2*m,qy=card.Y+2*m,match=0,total=0;
             for(int y=0;y<37;y++)for(int x=0;x<37;x++)
             {
@@ -107,8 +112,7 @@ namespace SnapLite
         }
         internal static void MaskSignatureForOcr(Bitmap image)
         {
-            if(!HasSignature(image))return;
-            var r=CardBounds(image.Size);r.Inflate(3,4);
+            var r=ExistingSignatureBounds(image);if(r.IsEmpty)return;r.Inflate(3,4);
             using(var g=Graphics.FromImage(image))g.FillRectangle(Brushes.White,r);
         }
         internal static bool Apply(Bitmap image)
@@ -130,61 +134,35 @@ namespace SnapLite
                 g.FillRectangle(Brushes.White,qx,qy,qr,qr);
                 for(int y=0;y<37;y++)for(int x=0;x<37;x++)
                     if(Rows[y][x]=='1')g.FillRectangle(Brushes.Black,qx+x*module,qy+y*module,module,module);
-                // ~18% of the data square; white margin around logo. Verified offline at 3–6 pixels/module.
-                int logoSize=(int)Math.Round(29*module*.18),lx=qx+(qr-logoSize)/2,ly=qy+(qr-logoSize)/2;
-                g.FillRectangle(Brushes.White,lx-module,ly-module,logoSize+2*module,logoSize+2*module);
-                using(var stream=new MemoryStream(Convert.FromBase64String(Logo)))
-                using(var logo=Image.FromStream(stream))
-                {
-                    g.InterpolationMode=InterpolationMode.HighQualityBicubic;
-                    g.DrawImage(logo,new Rectangle(lx,ly,logoSize,logoSize));
-                }
+                // Clean website-only signature. Use a high-contrast regular-weight font,
+                // a single centered line and grayscale antialiasing (no colored subpixel fringes).
                 g.SmoothingMode=SmoothingMode.AntiAlias;g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
-                // Contact rows are narrower than the QR symbol including its white margin.
-                int left=qx+module,icon=4*module,space=module;
-                float fontSize=3.35f*module;
+                float fontSize=4.5f*module;
                 using(var fmt=new StringFormat(StringFormat.GenericTypographic))
                 {
-                    fmt.FormatFlags|=StringFormatFlags.NoWrap;
-                    float available=qr-2*module-icon-space;
+                    fmt.FormatFlags|=StringFormatFlags.NoWrap;fmt.Alignment=StringAlignment.Center;fmt.LineAlignment=StringAlignment.Center;
                     for(;fontSize>2*module;fontSize-=.25f)
-                    {
-                        using(var font=new Font("Segoe UI",fontSize,GraphicsUnit.Pixel))
-                            if(Math.Max(g.MeasureString(Website,font,int.MaxValue,fmt).Width,g.MeasureString(Email,font,int.MaxValue,fmt).Width)<=available)break;
-                    }
-                    Color ink=Color.FromArgb(111,117,126);
-                    using(var font=new Font("Segoe UI",fontSize,GraphicsUnit.Pixel))
-                    using(var brush=new SolidBrush(ink))
-                    using(var pen=new Pen(ink,Math.Max(.8f,module*.27f)))
-                    {
-                        float y=qy+qr+module*.35f;
-                        using(var line=new Pen(Color.FromArgb(224,226,230),1))g.DrawLine(line,qx+module,y,qx+qr-module,y);
-                        y+=module;
-                        for(int row=0;row<2;row++)
-                        {
-                            float top=y+row*4.4f*module;
-                            var glyph=new RectangleF(left,top+(4.4f*module-icon)/2,icon,icon);
-                            if(row==0)
-                            {
-                                g.DrawEllipse(pen,glyph);g.DrawEllipse(pen,glyph.X+glyph.Width*.28f,glyph.Y,glyph.Width*.44f,glyph.Height);
-                                g.DrawLine(pen,glyph.Left,glyph.Y+glyph.Height/2,glyph.Right,glyph.Y+glyph.Height/2);
-                            }
-                            else
-                            {
-                                var box=new RectangleF(glyph.X,glyph.Y+glyph.Height*.18f,glyph.Width,glyph.Height*.64f);
-                                g.DrawRectangle(pen,box.X,box.Y,box.Width,box.Height);
-                                g.DrawLines(pen,new[]{new PointF(box.Left,box.Top),new PointF(box.X+box.Width/2,box.Y+box.Height*.6f),new PointF(box.Right,box.Top)});
-                            }
-                            g.DrawString(row==0?Website:Email,font,brush,new PointF(left+icon+space,top),fmt);
-                        }
-                    }
+                        using(var trial=new Font("Segoe UI",fontSize,FontStyle.Regular,GraphicsUnit.Pixel))
+                            if(g.MeasureString(Website,trial,int.MaxValue,StringFormat.GenericTypographic).Width<=qr-2*module)break;
+                    using(var font=new Font("Segoe UI",fontSize,FontStyle.Regular,GraphicsUnit.Pixel))
+                    using(var brush=new SolidBrush(Color.FromArgb(55,60,66)))
+                        g.DrawString(Website,font,brush,new RectangleF(qx,qy+qr,qr,6*module),fmt);
                 }
             }
             return true;
         }
         internal static void CopyImage(Bitmap image)
         {
-            using(var copy=new Bitmap(image)){Apply(copy);System.Windows.Forms.Clipboard.SetImage(copy);}
+            using(var copy=new Bitmap(image.Width,image.Height,PixelFormat.Format24bppRgb))
+            using(var png=new MemoryStream())
+            {
+                using(var g=Graphics.FromImage(copy)){g.Clear(Color.White);g.DrawImageUnscaled(image,0,0);}
+                Apply(copy);copy.Save(png,ImageFormat.Png);png.Position=0;
+                var data=new System.Windows.Forms.DataObject();
+                data.SetData(System.Windows.Forms.DataFormats.Bitmap,true,copy);
+                data.SetData("PNG",false,png);
+                System.Windows.Forms.Clipboard.SetDataObject(data,true,5,80);
+            }
         }
         internal static void Save(Bitmap image,string path)
         {
