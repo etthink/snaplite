@@ -1,0 +1,58 @@
+name: Publish SnapLite v0.3.0-alpha.3
+
+on:
+  push:
+    branches: [rewrite/snaplite-v0.3]
+    paths: ['.github/workflows/publish-dpi-fix.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: snaplite-v0.3.0-alpha.3
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v0.3.0-alpha.3
+      TESTED_SHA: 7dafc60cbd714673b16f3a2abd347c88d8c09d34
+      RUN_ID: '50152335205'
+    steps:
+      - name: Verify Windows build and regression tests
+        run: |
+          set -euo pipefail
+          gh run watch "$RUN_ID" --exit-status --interval 5
+          test "$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq .head_sha)" = "$TESTED_SHA"
+          test "$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq .conclusion)" = success
+          gh run download "$RUN_ID" --name SnapLite-v03-win-x64 --dir SnapLite
+          test -f SnapLite/SnapLite.exe
+          for check in 'pass=True' 'no_main_window=True' 'overlay_retained=True' 'clipboard_selection=True' 'selection_repeated=True' 'dpi_icon_scaling=True'; do grep -Fq "$check" SnapLite/ui-smoke.txt; done
+          cat SnapLite/ui-smoke.txt
+          zip -q -r "SnapLite-$TAG-win-x64.zip" SnapLite
+          sha256sum "SnapLite-$TAG-win-x64.zip" > "SnapLite-$TAG-win-x64.zip.sha256"
+      - name: Publish portable preview
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then echo "Release exists"; exit 0; fi
+          cat > notes.md <<'EOF'
+          ## SnapLite 0.3 Alpha 3
+
+          修复贴图选字后 SelectionMenu 已释放对象异常，删除临时弹出菜单，改用贴图内的浮动复制按钮。保留直接拖选、Ctrl+C、Shift+C 和原位截图交互。
+
+          - 工具栏改为统一绘制的矢量图标，不使用字体符号拼凑图标。
+          - 左侧标注、右侧输出，白色紧凑工具栏、浅蓝选中状态、悬停提示。
+          - 图标及按钮大小按选区所在显示器的 DPI 计算，避免固定像素图标。
+          - Windows 自动验收覆盖重复拖选、点击复制、键盘复制和图标 100% / 125% / 150% / 200% / 250% 尺寸校验。真实多屏 DPI、外观仍需桌面验收。
+
+          先退出旧版所有 SnapLite.exe，解压完整目录运行新版。Windows x64，.NET Framework 4.8，无需 Python。
+
+          测试日志：https://github.com/etthink/snaplite/actions/runs/50152335205
+          EOF
+          gh release create "$TAG" "SnapLite-$TAG-win-x64.zip" "SnapLite-$TAG-win-x64.zip.sha256" --target "$TESTED_SHA" --title "SnapLite 0.3 · 高 DPI 工具栏与选字修复" --notes-file notes.md --prerelease
