@@ -1,0 +1,155 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Text;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+namespace SnapLite
+{
+    sealed class PinWindow : Form
+    {
+        sealed class Cell { internal string Text; internal RectangleF Rect; internal int Line; }
+        readonly Bitmap image;
+        readonly List<Cell> cells=new List<Cell>();
+        string allText="", tip="正在识别…";
+        float zoom=1f;
+        int anchor=-1, end=-1;
+        bool selecting,moving, closed, loading;
+        Point mouseStart, locationStart;
+        ContextMenuStrip menu;
+        readonly bool runOcr;
+        internal PinWindow(Bitmap bmp,bool runOcr=true)
+        {
+            image=bmp;this.runOcr=runOcr;
+            FormBorderStyle=FormBorderStyle.None;TopMost=true;ShowInTaskbar=false;DoubleBuffered=true;KeyPreview=true;
+            StartPosition=FormStartPosition.CenterScreen;
+            var screen=Screen.FromPoint(Cursor.Position).WorkingArea;
+            zoom=Math.Min(1f,Math.Min((float)(screen.Width-40)/bmp.Width,(float)(screen.Height-40)/bmp.Height));
+            ResizeImage();
+            menu=new ContextMenuStrip();
+            menu.Items.Add("复制图片",null,(s,e)=>{try{Clipboard.SetImage(image);}catch(Exception ex){MessageBox.Show(ex.Message);}});
+            menu.Items.Add("复制选中文字",null,(s,e)=>CopySelection());
+            menu.Items.Add("复制全部文字",null,(s,e)=>CopyAll());
+            menu.Items.Add("关闭",null,(s,e)=>Close());
+            ContextMenuStrip=menu;
+            Shown+=(s,e)=>{if(this.runOcr)Recognize();else tip="";};
+            MouseDown+=OnDown;MouseMove+=OnMove;MouseUp+=OnUp;
+            MouseDoubleClick+=(s,e)=>{if(e.Button==MouseButtons.Left&&Hit(e.Location)<0)Close();};
+            MouseWheel+=(s,e)=>{zoom=Math.Max(0.15f,Math.Min(4,zoom*(e.Delta>0?1.12f:1/1.12f)));ResizeImage();};
+            KeyDown+=(s,e)=>
+            {
+                if(e.KeyCode==Keys.Escape)Close();
+                else if(e.Control&&e.KeyCode==Keys.C){if(anchor>=0)CopySelection();else try{Clipboard.SetImage(image);}catch{}}
+                else if(e.Shift&&e.KeyCode==Keys.C)CopyAll();
+                else if(e.Control&&e.KeyCode==Keys.A&&cells.Count>0){anchor=0;end=cells.Count-1;Invalidate();}
+            };
+        }
+        void ResizeImage()
+        {
+            ClientSize=new Size(Math.Max(12,(int)(image.Width*zoom)),Math.Max(12,(int)(image.Height*zoom)));Invalidate();
+        }
+        async void Recognize()
+        {
+            if(loading)return;loading=true;
+            var copy=new Bitmap(image);
+            try
+            {
+                var items=await Task.Run(()=>{
+                    using(copy){int ms;string err;var result=LocalOcr.RecognizeItems(copy,out ms,out err);
+                    if(result==null)throw new InvalidOperationException(err);return result;}
+                });
+                if(closed||IsDisposed)return;
+                allText=OcrTextLayout.JoinLines(items);
+                int row=0;
+                foreach(var line in OcrTextLayout.GroupRows(items))
+                {
+                    OcrItem previous=null;
+                    foreach(var item in line)
+                    {
+                        string t=item.Text.Trim();if(t.Length==0)continue;
+                        if(previous!=null && (item.Bounds.Left-previous.Bounds.Right>Math.Max(2,Math.Min(item.Bounds.Height,previous.Bounds.Height)*.28f) ||
+                            OcrTextLayout.MixedBoundary(previous.Text.Trim().LastChar(),t[0]) ||
+                            (OcrTextLayout.WordChar(previous.Text.Trim().LastChar())&&OcrTextLayout.WordChar(t[0]))))
+                            cells.Add(new Cell{Text=" ",Rect=RectangleF.Empty,Line=row});
+                        for(int i=0;i<t.Length;i++)
+                        {
+                            float w=item.Bounds.Width/t.Length;
+                            var rect=item.CharacterBounds!=null&&item.CharacterBounds.Length==t.Length?item.CharacterBounds[i]:new RectangleF(item.Bounds.X+i*w,item.Bounds.Y,w,item.Bounds.Height);
+                            cells.Add(new Cell{Text=t.Substring(i,1),Rect=rect,Line=row});
+                        }
+                        previous=item;
+                    }
+                    row++;
+                }
+                tip=cells.Count==0?"未识别到文字":"拖选文字 · Alt 拖动贴图";
+                Invalidate();
+                var timer=new System.Windows.Forms.Timer{Interval=1800};timer.Tick+=(s,e)=>{timer.Stop();timer.Dispose();if(!closed){tip="";Invalidate();}};timer.Start();
+            }
+            catch(Exception ex){if(!closed){tip="识别失败："+ex.Message;Invalidate();}Log.Write(ex.ToString());}
+            finally{loading=false;}
+        }
+        int Hit(Point p)
+        {
+            PointF q=new PointF(p.X/zoom,p.Y/zoom);
+            for(int i=0;i<cells.Count;i++){var r=cells[i].Rect;if(r.IsEmpty)continue;r.Inflate(1,1);if(r.Contains(q))return i;}
+            return -1;
+        }
+        int Nearest(Point p)
+        {
+            float best=float.MaxValue;int idx=-1;float x=p.X/zoom,y=p.Y/zoom;
+            for(int i=0;i<cells.Count;i++){var r=cells[i].Rect;if(r.IsEmpty)continue;float dx=x-r.X-r.Width/2,dy=y-r.Y-r.Height/2;float d=dx*dx+dy*dy*4;if(d<best){best=d;idx=i;}}
+            return idx;
+        }
+        void OnDown(object s,MouseEventArgs e)
+        {
+            if(e.Button!=MouseButtons.Left)return;
+            int hit=Hit(e.Location);
+            if(hit>=0&&(ModifierKeys&Keys.Alt)==0){anchor=end=hit;selecting=true;Invalidate();}
+            else {moving=true;mouseStart=Cursor.Position;locationStart=Location;}
+            Capture=true;
+        }
+        void OnMove(object s,MouseEventArgs e)
+        {
+            if(selecting){int i=Nearest(e.Location);if(i>=0)end=i;Invalidate();}
+            else if(moving){Point p=Cursor.Position;Location=new Point(locationStart.X+p.X-mouseStart.X,locationStart.Y+p.Y-mouseStart.Y);}
+            else Cursor=Hit(e.Location)>=0&&(ModifierKeys&Keys.Alt)==0?Cursors.IBeam:Cursors.SizeAll;
+        }
+        void OnUp(object s,MouseEventArgs e)
+        {
+            if(e.Button!=MouseButtons.Left)return;
+            bool wasSelecting=selecting;selecting=moving=false;Capture=false;
+            if(wasSelecting&&anchor>=0)
+            {
+                var popup=new ContextMenuStrip();
+                popup.Items.Add("复制",null,(a,b)=>CopySelection());popup.Items.Add("全部",null,(a,b)=>CopyAll());popup.Items.Add("关闭",null,(a,b)=>Close());
+                popup.Closed+=(a,b)=>popup.Dispose();popup.Show(this,e.Location);
+            }
+        }
+        void CopySelection()
+        {
+            if(anchor<0||end<0)return;int first=Math.Min(anchor,end),last=Math.Max(anchor,end);var text=new StringBuilder();
+            for(int i=first;i<=last;i++){if(i>first&&cells[i].Line!=cells[i-1].Line)text.AppendLine();text.Append(cells[i].Text);}
+            try{if(text.Length>0)Clipboard.SetText(text.ToString());}catch(Exception ex){MessageBox.Show(ex.Message);}
+        }
+        void CopyAll(){try{if(allText.Length>0)Clipboard.SetText(allText);}catch(Exception ex){MessageBox.Show(ex.Message);}}
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.InterpolationMode=InterpolationMode.HighQualityBicubic;
+            e.Graphics.DrawImage(image,ClientRectangle);
+            if(anchor>=0&&end>=0)
+            {
+                using(var brush=new SolidBrush(Color.FromArgb(100,40,110,245)))
+                    for(int i=Math.Min(anchor,end);i<=Math.Max(anchor,end);i++){var r=cells[i].Rect;if(!r.IsEmpty)e.Graphics.FillRectangle(brush,r.X*zoom,r.Y*zoom,r.Width*zoom,r.Height*zoom);}
+            }
+            if(tip.Length>0)TextRenderer.DrawText(e.Graphics,tip,Font,new Point(3,3),Color.FromArgb(30,30,30),Color.White);
+        }
+        protected override void Dispose(bool disposing)
+        {
+            if(disposing&&!closed){closed=true;image.Dispose();if(menu!=null)menu.Dispose();}
+            base.Dispose(disposing);
+        }
+    }
+    static class TextUtil{internal static char LastChar(this string s){return s[s.Length-1];}}
+}
