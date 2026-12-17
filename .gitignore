@@ -1,10 +1,7 @@
-# 本地便携 OCR 运行时（约 243 MB，第三方解释器、依赖和模型）
-/ocr/python/
-
-# 编译输出（根目录的 SnapLite.exe 才是当前程序；ocr 与程序同在项目目录）
+/src/bin/
+/src/obj/
 /src/*.exe
-
-# Python 运行缓存
-__pycache__/
-*.py[cod]
-.ready
+/dist/
+/ocr/python/
+/SnapLite.exe
+*.user

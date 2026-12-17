@@ -1,14 +1,14 @@
 ﻿using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
-using System.Net;
 using System.Text;
 using System.Threading;
-using System.Web.Script.Serialization;
+using System.Runtime.InteropServices;
+using Sdcb.SimdPaddleOCR;
+using Sdcb.SimdPaddleOCR.Models.ChineseV6Small;
 
 namespace SnapLite
 {
@@ -19,6 +19,8 @@ namespace SnapLite
         public float[][] Box;
         public float Score;
         public RectangleF Bounds;
+        // 与 Trim 后文本的 UTF-16 索引对应；无法对齐时为 null，保留旧选字兜底。
+        public RectangleF[] CharacterBounds;
     }
 
     /// <summary>把 OCR 词条按版面还原成自然阅读顺序；截图直接取字与贴图“复制全部”共用。</summary>
@@ -122,272 +124,219 @@ namespace SnapLite
         }
     }
 
-    /// <summary>本地 RapidOCR（PP-OCRv6）服务客户端：常驻 127.0.0.1:57321</summary>
+    /// <summary>纯 C# 离线 OCR：按需加载模型，串行推理，空闲 15 秒释放。</summary>
     static class LocalOcr
     {
-        public const int Port = 57321;
+        static readonly object Gate = new object();
+        static readonly TimeSpan IdleTime = TimeSpan.FromSeconds(15);
+        static PaddleOcrAll engine;
+        static DateTime lastUseUtc;
+        static Timer idleTimer;
+        static bool closing;
 
-        static readonly object _lock = new object();
-        static readonly object _workLock = new object();
-        static DateTime _lastTry = DateTime.MinValue;
-        static bool _up;
-        static int _launchedPid;
-
-        static string BaseUrl { get { return "http://127.0.0.1:" + Port; } }
-
-        // 项目目录内自带离线运行时：<exe 所在目录>\ocr\python\pythonw.exe。
-        static string RuntimeRootPath()
+        static void Log(string text)
         {
-            string exe = "";
-            try { exe = typeof(LocalOcr).Assembly.Location; } catch { }
-            string dir = string.IsNullOrEmpty(exe) ? AppDomain.CurrentDomain.BaseDirectory : Path.GetDirectoryName(exe);
-            return Path.Combine(dir, "ocr");
-        }
-
-        static string Get(string url, int timeoutMs)
-        {
-            var req = (HttpWebRequest)WebRequest.Create(url);
-            req.Method = "GET";
-            req.Timeout = timeoutMs;
-            req.ReadWriteTimeout = timeoutMs;
-            req.Proxy = null;
-            req.KeepAlive = false;
-            using (var resp = (HttpWebResponse)req.GetResponse())
-            using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                return sr.ReadToEnd();
-        }
-
-        static string Post(string url, byte[] body, int timeoutMs)
-        {
-            var req = (HttpWebRequest)WebRequest.Create(url);
-            req.Method = "POST";
-            req.ContentType = "application/octet-stream";
-            req.Timeout = timeoutMs;
-            req.ReadWriteTimeout = timeoutMs;
-            req.Proxy = null;
-            req.KeepAlive = false;
-            req.ContentLength = body.Length;
-            using (var s = req.GetRequestStream()) s.Write(body, 0, body.Length);
-            using (var resp = (HttpWebResponse)req.GetResponse())
-            using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                return sr.ReadToEnd();
-        }
-
-        static bool Ping(int timeoutMs)
-        {
-            try { return Get(BaseUrl + "/ping", timeoutMs).IndexOf("\"ok\"", StringComparison.Ordinal) >= 0; }
-            catch { return false; }
-        }
-
-        public static bool IsUp(int timeoutMs)
-        {
-            return Ping(timeoutMs);
-        }
-
-        static bool StartServerProcess()
-        {
-            string root = RuntimeRootPath();
-            string pyw = Path.Combine(root, @"python\pythonw.exe");
-            string script = Path.Combine(root, "server.py");
-            if (!File.Exists(pyw) || !File.Exists(script)) return false;
-            var psi = new ProcessStartInfo(pyw, "\"" + script + "\"");
-            psi.WorkingDirectory = root;
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            psi.WindowStyle = ProcessWindowStyle.Hidden;
-            var p = Process.Start(psi);
-            if (p == null) return false;
-            _launchedPid = p.Id;
-            p.Dispose();
-            return true;
-        }
-
-        /// <summary>确保服务可用；仅在真正需要识别时调用，不做后台预热。</summary>
-        public static bool EnsureRunning()
-        {
-            lock (_lock)
+            try
             {
-                return EnsureRunningCore();
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SnapLite");
+                Directory.CreateDirectory(dir);
+                string path = Path.Combine(dir, "ocr.log");
+                if (File.Exists(path) && new FileInfo(path).Length > 262144) File.Delete(path);
+                File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + text + Environment.NewLine, Encoding.UTF8);
             }
+            catch { }
         }
 
-        static bool EnsureRunningCore()
+        static PaddleOcrAll GetEngine()
         {
-            if (_up && Ping(400)) return true;
-            if (Ping(400)) { _up = true; return true; }
-            // 失败后 20 秒内不重复拉起，但立即返回，不再空等几十秒。
-            if ((DateTime.Now - _lastTry).TotalSeconds <= 20) return false;
-            _lastTry = DateTime.Now;
-            bool started = false;
-            try { started = StartServerProcess(); } catch { }
-            if (!started) return false;
-            for (int i = 0; i < 80; i++)
+            if (closing) throw new ObjectDisposedException("LocalOcr");
+            if (engine == null)
             {
-                if (Ping(300)) { _up = true; return true; }
-                Thread.Sleep(250);
+                var clock = Stopwatch.StartNew();
+                engine = PaddleOcrAll.Load(ChineseV6SmallModels.Default);
+                Log("PP-OCRv6 Small loaded in " + clock.ElapsedMilliseconds + " ms");
             }
-            return false;
+            return engine;
         }
 
-        /// <summary>识别整张图，返回带原图坐标的词条；失败返回 null。识别结束立即关闭 OCR 子进程，不常驻内存。</summary>
-        public static List<OcrItem> RecognizeItems(Bitmap src, out int ms, out string err)
+        static void ReleaseEngine()
         {
-            // 多个贴图可能同时请求 OCR：串行执行，避免一个请求结束时关掉另一个仍在使用的服务。
-            lock (_workLock)
+            var old = engine;
+            engine = null;
+            if (old != null) old.Dispose();
+        }
+
+        static void ReleaseIdle(object unused)
+        {
+            lock (Gate)
             {
-                try { return RecognizeItemsCore(src, out ms, out err); }
-                finally
+                if (closing || engine == null) return;
+                TimeSpan remaining = IdleTime - (DateTime.UtcNow - lastUseUtc);
+                if (remaining > TimeSpan.Zero)
                 {
-                    try { Shutdown(); } catch { }
+                    if (idleTimer != null) idleTimer.Change(remaining, Timeout.InfiniteTimeSpan);
+                    return;
                 }
+                try { ReleaseEngine(); Log("OCR model disposed after idle"); }
+                catch (Exception ex) { Log("OCR dispose failed: " + ex); }
             }
         }
 
-        static List<OcrItem> RecognizeItemsCore(Bitmap src, out int ms, out string err)
+        static byte[] ToBgr(Bitmap src)
+        {
+            int width = src.Width, height = src.Height;
+            int rowBytes = checked(width * 3);
+            byte[] bgr = new byte[checked(rowBytes * height)];
+            using (var rgb = new Bitmap(width, height, PixelFormat.Format24bppRgb))
+            {
+                using (var g = Graphics.FromImage(rgb))
+                {
+                    g.Clear(Color.White);
+                    g.DrawImage(src, new Rectangle(0, 0, width, height), 0, 0, width, height, GraphicsUnit.Pixel);
+                }
+                var data = rgb.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+                try
+                {
+                    for (int y = 0; y < height; y++)
+                        Marshal.Copy(new IntPtr(data.Scan0.ToInt64() + (long)y * data.Stride), bgr, y * rowBytes, rowBytes);
+                }
+                finally { rgb.UnlockBits(data); }
+            }
+            return bgr;
+        }
+
+        static RectangleF Bounds(float x1, float y1, float x2, float y2, float x3, float y3, float x4, float y4, int w, int h)
+        {
+            float l = Math.Max(0, Math.Min(Math.Min(x1, x2), Math.Min(x3, x4)));
+            float t = Math.Max(0, Math.Min(Math.Min(y1, y2), Math.Min(y3, y4)));
+            float r = Math.Min(w, Math.Max(Math.Max(x1, x2), Math.Max(x3, x4)));
+            float b = Math.Min(h, Math.Max(Math.Max(y1, y2), Math.Max(y3, y4)));
+            if (float.IsNaN(l) || float.IsNaN(t) || float.IsNaN(r) || float.IsNaN(b) || r <= l || b <= t)
+                return RectangleF.Empty;
+            return RectangleF.FromLTRB(l, t, r, b);
+        }
+
+        static RectangleF[] CharacterRects(PaddleOcrLine line, int w, int h)
+        {
+            // CTC token 的几何框是估算结果，并非逐字检测；仅在文本完全对齐时使用。
+            try
+            {
+                var boxes = line.EstimateCharacterBoxes();
+                var text = new StringBuilder();
+                var rects = new List<RectangleF>();
+                foreach (var box in boxes)
+                {
+                    string token = box.Text ?? "";
+                    if (token.Length == 0) continue;
+                    RectangleF rect = Bounds(box.X1, box.Y1, box.X2, box.Y2, box.X3, box.Y3, box.X4, box.Y4, w, h);
+                    if (rect.IsEmpty) return null;
+                    text.Append(token);
+                    float step = rect.Width / token.Length;
+                    for (int i = 0; i < token.Length; i++)
+                        rects.Add(new RectangleF(rect.X + i * step, rect.Y, step, rect.Height));
+                }
+                string joined = text.ToString();
+                if (!string.Equals(joined.Trim(), line.Text.Trim(), StringComparison.Ordinal)) return null;
+                int first = joined.Length - joined.TrimStart().Length;
+                return rects.GetRange(first, joined.Trim().Length).ToArray();
+            }
+            catch (Exception ex) { Log("Character alignment unavailable: " + ex.Message); return null; }
+        }
+
+        public static List<OcrItem> RecognizeItems(Bitmap src, out int ms, out string err)
         {
             ms = 0;
             err = null;
             if (src == null) { err = "图片为空"; return null; }
-            if (!EnsureRunning()) { err = "本地识别服务未能启动"; return null; }
-
-            byte[] png;
-            using (var st = new MemoryStream())
+            lock (Gate)
             {
-                src.Save(st, ImageFormat.Png);
-                png = st.ToArray();
-            }
-
-            string json;
-            try { json = Post(BaseUrl + "/ocr", png, 120000); }
-            catch (Exception ex) { err = "请求识别服务失败：" + ex.Message; return null; }
-
-            try
-            {
-                var ser = new JavaScriptSerializer();
-                ser.MaxJsonLength = 128 * 1024 * 1024;
-                var root = ser.Deserialize<Dictionary<string, object>>(json);
-                if (root == null) { err = "识别结果解析失败"; return null; }
-
-                object okv;
-                bool ok = root.TryGetValue("ok", out okv) && Convert.ToBoolean(okv);
-                if (!ok)
+                var clock = Stopwatch.StartNew();
+                try
                 {
-                    object ev;
-                    err = root.TryGetValue("err", out ev) ? Convert.ToString(ev) : "识别失败";
+                    if (idleTimer != null) idleTimer.Change(Timeout.Infinite, Timeout.Infinite);
+                    int w = src.Width, h = src.Height;
+                    byte[] bgr = ToBgr(src);
+                    var ocr = GetEngine();
+                    var result = ocr.Run(bgr, w, h, options: new PaddleOcrRunOptions { ReturnCtcAlignment = true });
+                    var list = new List<OcrItem>();
+                    foreach (var line in result.Lines)
+                    {
+                        if (string.IsNullOrWhiteSpace(line.Text)) continue;
+                        var b = line.Box;
+                        RectangleF rect = Bounds(b.X1, b.Y1, b.X2, b.Y2, b.X3, b.Y3, b.X4, b.Y4, w, h);
+                        if (rect.IsEmpty) continue;
+                        list.Add(new OcrItem
+                        {
+                            Text = line.Text, Score = line.RecognitionScore, Bounds = rect,
+                            Box = new[] { new[] { b.X1, b.Y1 }, new[] { b.X2, b.Y2 }, new[] { b.X3, b.Y3 }, new[] { b.X4, b.Y4 } },
+                            CharacterBounds = CharacterRects(line, w, h)
+                        });
+                    }
+                    ms = (int)Math.Min(int.MaxValue, clock.ElapsedMilliseconds);
+                    Log("OCR success: " + list.Count + " lines, " + ms + " ms (including model loading when cold)");
+                    return list;
+                }
+                catch (Exception ex)
+                {
+                    err = "本地 OCR 失败：" + ex.Message;
+                    Log("OCR failed: " + ex);
+                    try { ReleaseEngine(); } catch { }
                     return null;
                 }
-
-                object msv;
-                if (root.TryGetValue("ms", out msv)) ms = Convert.ToInt32(msv);
-
-                var list = new List<OcrItem>();
-                object lv;
-                if (!root.TryGetValue("lines", out lv)) return list;
-                var arr = lv as IList;
-                if (arr == null) return list;
-
-                foreach (var raw in arr)
+                finally
                 {
-                    var d = raw as Dictionary<string, object>;
-                    if (d == null) continue;
-
-                    object tv, bv, sv;
-                    if (!d.TryGetValue("b", out bv)) continue;
-                    var pts = bv as IList;
-                    if (pts == null || pts.Count < 3) continue;
-
-                    var ptList = new List<PointF>();
-                    foreach (var item2 in pts)
+                    lastUseUtc = DateTime.UtcNow;
+                    if (engine != null && !closing)
                     {
-                        var p = item2;
-                        var xy = p as IList;
-                        if (xy == null || xy.Count < 2) continue;
-                        ptList.Add(new PointF(Convert.ToSingle(xy[0]), Convert.ToSingle(xy[1])));
+                        if (idleTimer == null) idleTimer = new Timer(ReleaseIdle, null, Timeout.Infinite, Timeout.Infinite);
+                        idleTimer.Change(IdleTime, Timeout.InfiniteTimeSpan);
                     }
-                    if (ptList.Count < 3) continue;
-
-                    float minX = float.MaxValue, minY = float.MaxValue, maxX = float.MinValue, maxY = float.MinValue;
-                    foreach (var p in ptList)
-                    {
-                        if (p.X < minX) minX = p.X;
-                        if (p.X > maxX) maxX = p.X;
-                        if (p.Y < minY) minY = p.Y;
-                        if (p.Y > maxY) maxY = p.Y;
-                    }
-
-                    var item = new OcrItem();
-                    item.Text = d.TryGetValue("t", out tv) ? Convert.ToString(tv) : "";
-                    item.Score = d.TryGetValue("s", out sv) ? Convert.ToSingle(sv) : 1f;
-                    item.Box = new float[ptList.Count][];
-                    for (int i = 0; i < ptList.Count; i++) item.Box[i] = new float[] { ptList[i].X, ptList[i].Y };
-                    item.Bounds = new RectangleF(minX, minY, maxX - minX, maxY - minY);
-                    if ((item.Text ?? "").Trim().Length == 0) continue;
-                    list.Add(item);
                 }
-                return list;
-            }
-            catch (Exception ex)
-            {
-                err = "识别结果解析失败：" + ex.Message;
-                return null;
             }
         }
 
-        /// <summary>关闭本次 OCR 子进程，释放内存；每次识别结束和程序退出时调用。</summary>
         public static bool Shutdown()
         {
-            lock (_lock)
+            lock (Gate)
             {
-                _lastTry = DateTime.MinValue;
-                _up = false;
-                bool responded = false;
-                try { Get(BaseUrl + "/shutdown", 1000); responded = true; } catch { }
-                if (responded)
-                {
-                    // 等端口真正关闭；通常几十毫秒内完成。
-                    for (int i = 0; i < 30; i++)
-                    {
-                        if (!Ping(80)) { _launchedPid = 0; return true; }
-                        Thread.Sleep(50);
-                    }
-                }
-                bool killed = KillServer();
-                return responded || killed;
+                closing = true;
+                if (idleTimer != null) { idleTimer.Dispose(); idleTimer = null; }
+                try { ReleaseEngine(); return true; }
+                catch (Exception ex) { Log("OCR shutdown failed: " + ex); return false; }
             }
         }
 
-        /// <summary>兜底：按运行时路径精确结束本项目的 pythonw 进程，并等它退出。</summary>
-        public static bool KillServer()
+        // 无托盘、无热键、无剪贴板的自动化验收入口。
+        public static int SmokeTest(string report)
         {
-            bool killed = false;
             try
             {
-                string prefix = RuntimeRootPath().TrimEnd('\\') + "\\";
-                foreach (var p in Process.GetProcessesByName("pythonw"))
+                using (var bmp = new Bitmap(760, 180, PixelFormat.Format24bppRgb))
                 {
-                    try
+                    using (var g = Graphics.FromImage(bmp))
+                    using (var font = new Font("Microsoft YaHei UI", 28, FontStyle.Regular, GraphicsUnit.Pixel))
                     {
-                        bool ours = p.Id == _launchedPid;
-                        if (!ours)
-                        {
-                            try { ours = p.MainModule.FileName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase); }
-                            catch { }
-                        }
-                        if (ours)
-                        {
-                            p.Kill();
-                            p.WaitForExit(1000);
-                            killed = true;
-                            if (p.Id == _launchedPid) _launchedPid = 0;
-                        }
+                        g.Clear(Color.White);
+                        g.DrawString("SnapLite OCR 12345", font, Brushes.Black, 20, 20);
+                        g.DrawString("中文文字识别测试", font, Brushes.Black, 20, 85);
                     }
-                    catch { }
-                    finally { try { p.Dispose(); } catch { } }
+                    int cold, warm; string error;
+                    var first = RecognizeItems(bmp, out cold, out error);
+                    if (first == null) throw new InvalidOperationException(error);
+                    var second = RecognizeItems(bmp, out warm, out error);
+                    if (second == null) throw new InvalidOperationException(error);
+                    string result = OcrTextLayout.JoinLines(second);
+                    int aligned = 0;
+                    foreach (var item in second)
+                        if (item.CharacterBounds != null && item.CharacterBounds.Length == item.Text.Trim().Length) aligned++;
+                    bool pass = result.IndexOf("12345", StringComparison.Ordinal) >= 0 &&
+                        result.Contains("中文") && aligned > 0;
+                    File.WriteAllText(report, "cold_ms=" + cold + "\nwarm_ms=" + warm + "\naligned_lines=" + aligned + "\n" + result, Encoding.UTF8);
+                    return pass ? 0 : 2;
                 }
-                _up = false;
             }
-            catch { }
-            return killed;
+            catch (Exception ex) { try { File.WriteAllText(report, ex.ToString(), Encoding.UTF8); } catch { } return 2; }
+            finally { Shutdown(); }
         }
     }
 }

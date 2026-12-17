@@ -1,0 +1,29 @@
+name: Windows build and OCR smoke test
+
+on:
+  push:
+    branches: [main, fix/tray-registration]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build and test OCR
+        shell: powershell
+        run: .\src\compile.ps1 -SmokeTest
+      - name: Upload portable Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: SnapLite-win-x64
+          path: dist/SnapLite/
+          if-no-files-found: error
