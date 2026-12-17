@@ -1,9 +1,9 @@
 ﻿# 轻截 SnapLite 编译脚本
 # 用系统自带的 .NET Framework csc.exe 编译，无需 Visual Studio / .NET SDK。
 # 用法：在 src 目录执行  powershell -NoProfile -ExecutionPolicy Bypass -File .\compile.ps1
-# 产物：与本脚本同目录的 SnapLite.exe
+# 产物：src 与项目根目录的 SnapLite.exe（成功编译后同步）
 
-$ErrorActionPreference = 'Continue'
+$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 $d = $PSScriptRoot
@@ -12,8 +12,8 @@ $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path $csc)) { "找不到 csc.exe：$csc"; exit 1 }
 
 $list = @(
-  "/nologo", "/target:winexe", "/optimize+", "/platform:anycpu",
-  "/out:$d\SnapLite.exe",
+  "/nologo", "/target:winexe", "/optimize+", "/platform:anycpu", "/codepage:65001",
+  "/out:$d\SnapLite.build.exe",
   "/r:System.dll", "/r:System.Core.dll", "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll",
   "/r:C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Web.Extensions.dll"
 )
@@ -22,10 +22,26 @@ if (Test-Path "$d\app.ico") { $list += "/win32icon:$d\app.ico" }
 $list += "$d\SnapLite.cs"
 $list += "$d\OcrLocal.cs"
 
+$build = Join-Path $d 'SnapLite.build.exe'
+$srcExe = Join-Path $d 'SnapLite.exe'
+$rootExe = Join-Path (Split-Path $d -Parent) 'SnapLite.exe'
+if (Test-Path $build) { Remove-Item $build -Force }
 & $csc $list
-"退出码: $LASTEXITCODE"
-if (Test-Path "$d\SnapLite.exe") {
-  $f = Get-Item "$d\SnapLite.exe"
-  "exe 大小: " + [math]::Round($f.Length / 1KB, 1) + " KB  " + $f.LastWriteTime
-  "提示: 覆盖安装目录前请先结束 SnapLite 进程，覆盖后重新启动才生效。"
+$code = $LASTEXITCODE
+"退出码: $code"
+if ($code -ne 0 -or -not (Test-Path $build)) {
+  if (Test-Path $build) { Remove-Item $build -Force }
+  exit 1
 }
+# 不自动终止用户的截图进程，避免丢失正在编辑的内容。
+if (Get-Process SnapLite -ErrorAction SilentlyContinue) {
+  Write-Error '请先退出所有 SnapLite 进程，然后重新运行编译脚本。'
+  exit 1
+}
+Copy-Item $build $srcExe -Force
+Copy-Item $build $rootExe -Force
+Remove-Item $build -Force
+$f = Get-Item $rootExe
+"已同步 src 与项目根目录 exe: " + $f.FullName
+"exe 大小: " + [math]::Round($f.Length / 1KB, 1) + " KB  " + $f.LastWriteTime
+exit 0

@@ -9,7 +9,6 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
-using Microsoft.Win32;
 
 namespace SnapLite
 {
@@ -19,6 +18,10 @@ namespace SnapLite
     {
         public const uint MOD_ALT = 1, MOD_CONTROL = 2, MOD_SHIFT = 4, MOD_WIN = 8;
         public const int WM_HOTKEY = 0x0312;
+        public const int WM_TRAY = 0x8001;
+        public static readonly int TaskbarCreated = RegisterWindowMessage("TaskbarCreated");
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int RegisterWindowMessage(string name);
+        [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
         public const uint GA_ROOT = 2;
         public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
 
@@ -73,7 +76,7 @@ namespace SnapLite
     {
         public static float Scale = 1f;
 
-        // 单实例保护：同一路径重复启动时只保留一个进程，第二次启动改为唤醒并提示
+        // 当前登录会话只允许一个 SnapLite 实例；重复启动请求恢复托盘
         const string MutexName = "Local\\SnapLite_SingleInstance";
         internal const string HintEventName = "Local\\SnapLite_ShowHint";
         static Mutex instanceLock;
@@ -100,7 +103,13 @@ namespace SnapLite
                 Scale = Math.Max(1f, g.DpiX / 96f);
             }
 
-            Application.Run(new App());
+            try { Application.Run(new App()); }
+            catch (Exception ex)
+            {
+                TrayLog.Write("Startup failed: " + ex);
+                MessageBox.Show("轻截启动失败：" + ex.Message + "\n日志：" + TrayLog.PathName,
+                    "轻截", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
         }
 
         // 已有实例在跑：通知它弹一个托盘提示，然后自己退出
@@ -123,10 +132,10 @@ namespace SnapLite
 
     class App : ApplicationContext
     {
-        public static NotifyIcon Tray;
+        public static ShellTray Tray;
         static Icon trayIcon;
         readonly HostForm host;
-        System.Windows.Forms.Timer promoteTimer;
+        System.Windows.Forms.Timer trayTimer;
         System.Windows.Forms.Timer memoryTimer;
         string shotKey = "未注册", pinKey = "未注册";
 
@@ -145,43 +154,18 @@ namespace SnapLite
             pinKey = Register(h, 2, PinCands);
             host.Hotkey += OnHotkey;
             BuildTray();
+            host.TrayMessage += OnTrayMessage;
+            host.TaskbarRestarted += delegate
+            {
+                if (!host.IsDisposed && host.IsHandleCreated)
+                    host.BeginInvoke((MethodInvoker)delegate { if (Tray != null) Tray.EnsureRegistered(); });
+            };
             StartHintListener();
             StartHousekeeping();
         }
 
-        // Windows 11 默认把新程序的托盘图标收进 ^ 溢出区。当前 exe 首次注册图标后，
-        // 将它自己的 NotifyIconSettings.IsPromoted 设为 1，让托盘图标直接常显。
-        static bool TryPromoteTrayIcon()
-        {
-            try
-            {
-                string exe = Path.GetFullPath(Application.ExecutablePath);
-                using (var root = Registry.CurrentUser.OpenSubKey(@"Control Panel\NotifyIconSettings", true))
-                {
-                    if (root == null) return false;
-                    foreach (var name in root.GetSubKeyNames())
-                    {
-                        using (var key = root.OpenSubKey(name, true))
-                        {
-                            if (key == null) continue;
-                            string path = key.GetValue("ExecutablePath") as string;
-                            if (string.IsNullOrEmpty(path)) continue;
-                            try { if (!string.Equals(Path.GetFullPath(path), exe, StringComparison.OrdinalIgnoreCase)) continue; }
-                            catch { continue; }
-                            object promoted = key.GetValue("IsPromoted");
-                            if (!(promoted is int) || (int)promoted != 1)
-                                key.SetValue("IsPromoted", 1, RegistryValueKind.DWord);
-                            object hidden = key.GetValue("IsHidden");
-                            if (hidden is int && (int)hidden != 0)
-                                key.SetValue("IsHidden", 0, RegistryValueKind.DWord);
-                            return true;
-                        }
-                    }
-                }
-            }
-            catch { }
-            return false;
-        }
+        // 不修改系统未公开的 NotifyIconSettings 注册表。
+        // 图标是否处于任务栏常显区由 Windows 和用户设置决定。
 
         static void TrimWorkingSet()
         {
@@ -191,19 +175,15 @@ namespace SnapLite
 
         void StartHousekeeping()
         {
-            promoteTimer = new System.Windows.Forms.Timer();
-            promoteTimer.Interval = 300;
-            int tries = 0;
-            promoteTimer.Tick += delegate
+            trayTimer = new System.Windows.Forms.Timer();
+            trayTimer.Interval = 1000;
+            trayTimer.Tick += delegate
             {
-                tries++;
-                if (TryPromoteTrayIcon() || tries >= 15)
-                {
-                    promoteTimer.Stop();
-                    promoteTimer.Dispose();
-                }
+                if (Tray == null) return;
+                // 注册失败时快速重试；成功后低频检查，覆盖 Explorer 重启/丢失等情况。
+                trayTimer.Interval = Tray.EnsureRegistered() ? 15000 : 1000;
             };
-            promoteTimer.Start();
+            trayTimer.Start();
 
             // OCR 不常驻。空闲时回收已关闭窗体的 GDI/位图，并把工作集还给系统。
             memoryTimer = new System.Windows.Forms.Timer();
@@ -237,7 +217,11 @@ namespace SnapLite
                                 {
                                     host.BeginInvoke((MethodInvoker)delegate
                                     {
-                                        Notify("轻截图已经在运行", "托盘里已经有了（可能折叠在 ^ 中），" + shotKey + " 截图 / " + pinKey + " 贴图");
+                                        if (Tray != null && Tray.EnsureRegistered())
+                                            Notify("轻截图已经在运行", "托盘图标已注册（可能折叠在 ^ 中），" + shotKey + " 截图 / " + pinKey + " 贴图");
+                                        else
+                                            MessageBox.Show("轻截正在运行，但托盘注册失败，程序会继续重试。\n日志：" + TrayLog.PathName,
+                                                "轻截", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                                     });
                                 }
                             }
@@ -320,9 +304,8 @@ namespace SnapLite
         {
             try
             {
-                Tray.Visible = false;
-                Tray.ContextMenuStrip = null;
-                Tray.Dispose();
+                if (trayTimer != null) { trayTimer.Stop(); trayTimer.Dispose(); }
+                if (Tray != null) { Tray.Dispose(); Tray = null; }
                 if (trayIcon != null) { trayIcon.Dispose(); trayIcon = null; }
             }
             catch { }
@@ -351,10 +334,12 @@ namespace SnapLite
 
         void BuildTray()
         {
-            Tray = new NotifyIcon();
-            trayIcon = BuildIcon();
-            Tray.Icon = trayIcon;
-            Tray.Text = "轻截 SnapLite";
+            try { trayIcon = BuildIcon(); }
+            catch (Exception ex)
+            {
+                TrayLog.Write("Custom icon failed: " + ex);
+                trayIcon = (Icon)SystemIcons.Application.Clone();
+            }
 
             var menu = new ContextMenuStrip();
             menu.Font = new Font("Microsoft YaHei UI", 9f);
@@ -373,31 +358,29 @@ namespace SnapLite
             miExit.Click += delegate { ExitApp(); };
             menu.Items.Add(miExit);
 
-            // 左键单击图标 = 截图（不用双击）；右键 = 原生弹出菜单
-            Tray.ContextMenuStrip = menu;
-            Tray.MouseUp += delegate(object s, MouseEventArgs e)
-            {
-                try
-                {
-                    if (e.Button != MouseButtons.Left) return;
-                    // 双击会被系统拆成两次单击，用时间闸挡掉第二次
-                    int guardMs = Math.Max(450, SystemInformation.DoubleClickTime + 50);
-                    if ((DateTime.Now - _lastTrayClick).TotalMilliseconds < guardMs) return;
-                    _lastTrayClick = DateTime.Now;
-                    DoShot();
-                }
-                catch { }
-            };
-            Tray.BalloonTipClicked += delegate { };
-
-            Tray.Text = ("轻截 · 截图 " + shotKey + " · 贴图 " + pinKey);
-            if (Tray.Text.Length > 62) Tray.Text = "轻截 SnapLite";
-            Tray.Visible = true;
+            string tip = "轻截 · 截图 " + shotKey + " · 贴图 " + pinKey;
+            Tray = new ShellTray(host, trayIcon, menu, tip);
+            Tray.EnsureRegistered();
 
             if (shotKey == "未注册" || pinKey == "未注册")
             {
                 Notify("热键被占用", "截图/贴图热键都被其他程序占用了，可从托盘菜单点击使用。");
             }
+        }
+
+        void OnTrayMessage(int msg)
+        {
+            if (Tray == null) return;
+            // 使用旧版回调布局（wParam 为图标 ID，lParam 为事件）。
+            if (msg == 0x0202 || msg == 0x0401 || msg == 0x0400)
+            {
+                int guardMs = Math.Max(450, SystemInformation.DoubleClickTime + 50);
+                if ((DateTime.Now - _lastTrayClick).TotalMilliseconds < guardMs) return;
+                _lastTrayClick = DateTime.Now;
+                DoShot();
+            }
+            else if (msg == 0x007B || msg == 0x0205)
+                Tray.ShowMenu();
         }
 
         void DoShot()
@@ -445,10 +428,165 @@ namespace SnapLite
         }
     }
 
-    /// <summary>隐藏消息窗口，接收全局热键</summary>
+    // 托盘注册结果由 Shell_NotifyIcon 返回，不依赖注册表或 WinForms Visible 状态。
+    static class TrayLog
+    {
+        public static string PathName
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SnapLite", "tray.log"); }
+        }
+        public static void Write(string message)
+        {
+            try
+            {
+                string path = PathName;
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                if (File.Exists(path) && new FileInfo(path).Length > 262144) File.Delete(path);
+                File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + message + Environment.NewLine, Encoding.UTF8);
+            }
+            catch { }
+        }
+    }
+
+    sealed class ShellTray : IDisposable
+    {
+        internal const uint IconId = 1;
+        const uint NIM_ADD = 0, NIM_MODIFY = 1, NIM_DELETE = 2, NIM_SETFOCUS = 3, NIM_SETVERSION = 4;
+        const uint NIF_MESSAGE = 1, NIF_ICON = 2, NIF_TIP = 4, NIF_INFO = 16;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct NotifyData
+        {
+            public uint cbSize;
+            public IntPtr hWnd;
+            public uint uID, uFlags, uCallbackMessage;
+            public IntPtr hIcon;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string szTip;
+            public uint dwState, dwStateMask;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string szInfo;
+            public uint uTimeoutOrVersion;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string szInfoTitle;
+            public uint dwInfoFlags;
+            public Guid guidItem;
+            public IntPtr hBalloonIcon;
+        }
+
+        [DllImport("shell32.dll", EntryPoint = "Shell_NotifyIconW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool ShellNotify(uint message, ref NotifyData data);
+
+        readonly HostForm host;
+        readonly Icon icon;
+        readonly ContextMenuStrip menu;
+        readonly string tip;
+        IntPtr hwnd;
+        bool? registered;
+        bool disposed;
+        public bool ExtendedCallbacks { get; private set; }
+
+        public ShellTray(HostForm host, Icon icon, ContextMenuStrip menu, string tip)
+        {
+            this.host = host;
+            this.icon = icon;
+            this.menu = menu;
+            this.tip = Limit(tip, 127);
+            menu.Closed += delegate
+            {
+                if (disposed || hwnd == IntPtr.Zero) return;
+                var data = MakeData(hwnd, 0);
+                ShellNotify(NIM_SETFOCUS, ref data);
+                Native.PostMessage(hwnd, 0, IntPtr.Zero, IntPtr.Zero);
+            };
+        }
+
+        static string Limit(string text, int max)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            return text.Length <= max ? text : text.Substring(0, max);
+        }
+
+        NotifyData MakeData(IntPtr handle, uint flags)
+        {
+            return new NotifyData
+            {
+                cbSize = (uint)Marshal.SizeOf(typeof(NotifyData)),
+                hWnd = handle, uID = IconId, uFlags = flags,
+                uCallbackMessage = Native.WM_TRAY, hIcon = icon.Handle,
+                szTip = tip, szInfo = "", szInfoTitle = ""
+            };
+        }
+
+        public bool EnsureRegistered()
+        {
+            if (disposed || host.IsDisposed || !host.IsHandleCreated) return false;
+            IntPtr current = host.Handle;
+            if (hwnd != IntPtr.Zero && hwnd != current)
+            {
+                var old = MakeData(hwnd, 0);
+                ShellNotify(NIM_DELETE, ref old);
+                registered = null;
+            }
+            hwnd = current;
+            var data = MakeData(hwnd, NIF_MESSAGE | NIF_ICON | NIF_TIP);
+            // MODIFY 成功表示图标仍存在；失败则 ADD。不会每次删除重建而导致闪烁。
+            bool ok = ShellNotify(NIM_MODIFY, ref data);
+            if (!ok)
+            {
+                ok = ShellNotify(NIM_ADD, ref data);
+                if (ok)
+                {
+                    var version = MakeData(hwnd, 0);
+                    version.uTimeoutOrVersion = 3; // NOTIFYICON_VERSION，保留旧回调布局
+                    ExtendedCallbacks = ShellNotify(NIM_SETVERSION, ref version);
+                    TrayLog.Write("NIM_ADD succeeded; version 3: " + ExtendedCallbacks);
+                }
+            }
+            if (registered != ok)
+            {
+                TrayLog.Write(ok ? "Tray registered: " + Application.ExecutablePath : "NIM_MODIFY/NIM_ADD failed; retrying");
+                registered = ok;
+            }
+            return ok;
+        }
+
+        public void ShowMenu()
+        {
+            if (disposed || menu.Visible) return;
+            Native.SetForegroundWindow(host.Handle);
+            menu.Show(host, host.PointToClient(Cursor.Position));
+            Native.PostMessage(host.Handle, 0, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        public void ShowBalloonTip(int timeout, string title, string text, ToolTipIcon kind)
+        {
+            if (!EnsureRegistered()) return;
+            var data = MakeData(hwnd, NIF_INFO);
+            data.szInfoTitle = Limit(title, 63);
+            data.szInfo = Limit(text, 255);
+            data.uTimeoutOrVersion = (uint)Math.Max(0, timeout);
+            data.dwInfoFlags = (uint)kind;
+            ShellNotify(NIM_MODIFY, ref data);
+        }
+
+        public void Dispose()
+        {
+            if (disposed) return;
+            disposed = true;
+            if (hwnd != IntPtr.Zero)
+            {
+                var data = MakeData(hwnd, 0);
+                ShellNotify(NIM_DELETE, ref data);
+            }
+            menu.Dispose();
+        }
+    }
+
+    /// <summary>隐藏消息窗口，接收全局热键与托盘事件</summary>
     class HostForm : Form
     {
         public event Action<int> Hotkey;
+        public event Action<int> TrayMessage;
+        public event Action TaskbarRestarted;
 
         public HostForm()
         {
@@ -463,6 +601,17 @@ namespace SnapLite
 
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg == Native.WM_TRAY)
+            {
+                var h = TrayMessage;
+                if (h != null && m.WParam.ToInt64() == ShellTray.IconId) h(m.LParam.ToInt32());
+                return;
+            }
+            if (Native.TaskbarCreated != 0 && m.Msg == Native.TaskbarCreated)
+            {
+                var h = TaskbarRestarted;
+                if (h != null) h();
+            }
             if (m.Msg == Native.WM_HOTKEY)
             {
                 int id = m.WParam.ToInt32();
