@@ -9,7 +9,7 @@ using System.Linq;
 namespace SnapLite
 {
     // Fixed URL QR (ISO QR, high error correction), generated offline. Four-module quiet zone.
-    // The bitmap logo is the user's original ETThink mark, resized for QR use.
+    // One final raster for every clipboard format and saved file.
     internal static class ExportSignature
     {
         internal const string Website="www.etthink.com";
@@ -151,22 +151,56 @@ namespace SnapLite
             }
             return true;
         }
-        internal static void CopyImage(Bitmap image)
+        static Bitmap Flatten(Bitmap image,Size size)
         {
-            using(var copy=new Bitmap(image.Width,image.Height,PixelFormat.Format24bppRgb))
-            using(var png=new MemoryStream())
+            var copy=new Bitmap(size.Width,size.Height,PixelFormat.Format24bppRgb);
+            try{using(var g=Graphics.FromImage(copy)){g.Clear(Color.White);g.DrawImageUnscaled(image,0,0);}return copy;}
+            catch{copy.Dispose();throw;}
+        }
+        // Output is guaranteed to contain a signature for an eligible image. Never paint
+        // over a busy corner: extend only the final raster with a white footer instead.
+        // The on-screen pin and OCR remain at their original dimensions.
+        internal static Bitmap PrepareOutput(Bitmap image,out string disposition)
+        {
+            var copy=Flatten(image,image.Size);
+            try
             {
-                using(var g=Graphics.FromImage(copy)){g.Clear(Color.White);g.DrawImageUnscaled(image,0,0);}
-                Apply(copy);copy.Save(png,ImageFormat.Png);png.Position=0;
-                var data=new System.Windows.Forms.DataObject();
-                data.SetData(System.Windows.Forms.DataFormats.Bitmap,true,copy);
-                data.SetData("PNG",false,png);
-                System.Windows.Forms.Clipboard.SetDataObject(data,true,5,80);
+                if(CardBounds(copy.Size).IsEmpty){disposition="below_600";return copy;}
+                if(HasSignature(copy)){disposition="existing";return copy;}
+                if(Apply(copy)){disposition="corner";return copy;}
+                int height=checked(image.Height+CardBounds(image.Size).Height+24);
+                // Card size depends on final dimensions, so recalculate until its top
+                // is strictly below the original image.
+                for(int i=0;i<12;i++)
+                {
+                    var card=CardBounds(new Size(image.Width,height));
+                    if(!card.IsEmpty&&card.Top>=image.Height+4)break;
+                    height=checked(height+Math.Max(8,image.Height+4-card.Top));
+                }
+                var finalSize=new Size(image.Width,height);
+                if(CardBounds(finalSize).Top<image.Height+4)throw new InvalidOperationException("Cannot fit signature footer");
+                copy.Dispose();copy=Flatten(image,finalSize);
+                if(!Apply(copy)||!HasSignature(copy))throw new InvalidOperationException("ETThink signature render failed");
+                disposition="footer";return copy;
+            }
+            catch{copy.Dispose();throw;}
+        }
+        internal static string CopyImage(Bitmap image)
+        {
+            using(var copy=PrepareOutput(image,out string disposition))
+            {
+                NativeImageClipboard.Write(copy);
+                Log.Write("image clipboard: "+image.Width+"x"+image.Height+" -> "+copy.Width+"x"+copy.Height+"; signature="+disposition);
+                return disposition;
             }
         }
         internal static void Save(Bitmap image,string path)
         {
-            using(var copy=new Bitmap(image)){Apply(copy);WriteImage(copy,path);}
+            using(var copy=PrepareOutput(image,out string disposition))
+            {
+                WriteImage(copy,path);
+                Log.Write("image save: "+image.Width+"x"+image.Height+" -> "+copy.Width+"x"+copy.Height+"; signature="+disposition);
+            }
         }
         static void WriteImage(Bitmap image,string path)
         {
@@ -198,6 +232,29 @@ namespace SnapLite
                 // Verify black QR finder pixel and white quiet zone (not just card background).
                 int m=card.Width/41,qx=card.X+2*m,qy=card.Y+2*m;
                 ok=ok&&blank.GetPixel(qx+4*m,qy+4*m).ToArgb()==Color.Black.ToArgb()&&blank.GetPixel(qx+m,qy+m).ToArgb()==Color.White.ToArgb();
+                using(var output=PrepareOutput(busy,out string mode))
+                {
+                    var r=CardBounds(output.Size);
+                    ok=ok&&mode=="footer"&&output.Width==busy.Width&&output.Height>busy.Height&&r.Top>=busy.Height&&HasSignature(output);
+                    // Verify every original pixel, including the busy corner, is unchanged.
+                    bool preserved=true;
+                    for(int y=0;y<busy.Height&&preserved;y++)for(int x=0;x<busy.Width;x++)
+                        if(output.GetPixel(x,y).ToArgb()!=busy.GetPixel(x,y).ToArgb()){preserved=false;break;}
+                    ok=ok&&preserved;
+                    using(var again=PrepareOutput(output,out string repeat))
+                        ok=ok&&repeat=="existing"&&again.Size==output.Size&&HasSignature(again);
+                }
+                using(var output=PrepareOutput(small,out string mode))
+                    ok=ok&&mode=="below_600"&&output.Size==small.Size&&!HasSignature(output);
+                string clipboardMode=CopyImage(busy);
+                bool rawClipboard=NativeImageClipboard.TestPayloads(out Size pastedSize);
+                ok=ok&&clipboardMode=="footer"&&rawClipboard&&pastedSize.Width==busy.Width&&pastedSize.Height>busy.Height;
+                using(var pasted=System.Windows.Forms.Clipboard.GetImage())
+                {
+                    if(pasted==null)ok=false;
+                    else using(var bitmap=new Bitmap(pasted))ok=ok&&bitmap.Size==pastedSize&&HasSignature(bitmap);
+                }
+                Console.WriteLine("busy_clipboard_footer="+(clipboardMode=="footer")+"; raw_png_and_dib="+rawClipboard);
                 string dir=Path.Combine(Path.GetTempPath(),"SnapLite-export-"+Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(dir);
                 try

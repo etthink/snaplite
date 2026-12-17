@@ -104,7 +104,7 @@ namespace SnapLite
         }
         void CopyImage()
         {
-            try{ExportSignature.CopyImage(image);ShowTip("已复制图片");}
+            try{string mode=ExportSignature.CopyImage(image);ShowTip(mode=="below_600"?"已复制图片 · 短边不足600px":mode=="footer"?"已复制图片 · 底部已加二维码":"已复制图片 · 带二维码");}
             catch(Exception ex){ShowTip("复制失败");Log.Write(ex.ToString());}
         }
         void SaveImage()
