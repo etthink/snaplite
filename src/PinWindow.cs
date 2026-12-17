@@ -100,7 +100,7 @@ namespace SnapLite
         internal bool TestSelectionCopy(List<OcrItem> items,out string copied)
         {
             SetItems(items);
-            // Select the first three characters via the same hit-test and drag path.
+            // Select four characters via the same hit-test and drag path.
             var expected="Snap";
             int i=cells.FindIndex(c=>c.Text=="S"&&!c.Rect.IsEmpty);
             if(i<0||i+3>=cells.Count){copied="";return false;}
@@ -142,9 +142,9 @@ namespace SnapLite
         {
             if(e.Button!=MouseButtons.Left)return;
             bool wasSelecting=selecting;selecting=moving=false;Capture=false;
-            if(wasSelecting&&anchor>=0&&anchor!=end)
+            if(wasSelecting&&anchor>=0)
             {
-                var popup=new ContextMenuStrip();
+                var popup=new SelectionMenu(CopySelection);
                 popup.Items.Add("复制",null,(a,b)=>CopySelection());popup.Items.Add("全部",null,(a,b)=>CopyAll());popup.Items.Add("关闭",null,(a,b)=>Close());
                 popup.Closed+=(a,b)=>popup.Dispose();popup.Show(this,e.Location);
             }
@@ -173,6 +173,16 @@ namespace SnapLite
             if (release) closed=true;
             base.Dispose(disposing);
             if(release){image.Dispose();if(menu!=null)menu.Dispose();}
+        }
+    }
+    sealed class SelectionMenu : ContextMenuStrip
+    {
+        readonly Action copy;
+        internal SelectionMenu(Action copy){this.copy=copy;}
+        protected override bool ProcessCmdKey(ref Message m,Keys keyData)
+        {
+            if(keyData==(Keys.Control|Keys.C)){copy();Close();return true;}
+            return base.ProcessCmdKey(ref m,keyData);
         }
     }
     static class TextUtil{internal static char LastChar(this string s){return s[s.Length-1];}}

@@ -38,7 +38,7 @@ namespace SnapLite
             AutoScaleMode=AutoScaleMode.None;Bounds=bounds;ShowInTaskbar=false;TopMost=true;
             DoubleBuffered=true;KeyPreview=true;Cursor=Cursors.Cross;
             Font=new Font("Microsoft YaHei UI",9f);
-            bar=new ToolStrip{Dock=DockStyle.None,GripStyle=ToolStripGripStyle.Hidden,AutoSize=true,
+            bar=new ToolStrip{Dock=DockStyle.None,GripStyle=ToolStripGripStyle.Hidden,AutoSize=false,CanOverflow=false,LayoutStyle=ToolStripLayoutStyle.HorizontalStackWithOverflow,
                 BackColor=Color.White,RenderMode=ToolStripRenderMode.System,Visible=false,Padding=new Padding(2)};
             AddTool(Tool.Select,"选区","↔");AddTool(Tool.Rectangle,"矩形","□");AddTool(Tool.Ellipse,"椭圆","○");
             AddTool(Tool.Arrow,"箭头","↗");AddTool(Tool.Pen,"画笔","✎");AddTool(Tool.Highlight,"荧光笔","▰");
@@ -77,6 +77,9 @@ namespace SnapLite
         {
             bar.Visible=!selection.IsEmpty&&!selecting&&!dragging;
             if(!bar.Visible)return;
+            int width=bar.Padding.Horizontal+4,height=28;
+            foreach(ToolStripItem item in bar.Items){Size sz=item.GetPreferredSize(Size.Empty);width+=sz.Width+item.Margin.Horizontal;height=Math.Max(height,sz.Height+item.Margin.Vertical+bar.Padding.Vertical);}
+            bar.Size=new Size(width,height);
             bar.PerformLayout();
             var monitor=Screen.FromPoint(PointToScreen(new Point(selection.Right-1,selection.Bottom-1))).Bounds;
             monitor.Offset(-Left,-Top);
@@ -251,8 +254,12 @@ namespace SnapLite
         void PinSelection()
         {
             if(selection.IsEmpty)return;CommitText();
-            var bmp=RenderSelection();var loc=PointToScreen(selection.Location);
-            Hide();var pin=new PinWindow(bmp,true,loc);pin.Show();Close();
+            var pin=CreatePin(true);
+            Hide();try{pin.Show();Close();}catch{pin.Dispose();Show();throw;}
+        }
+        PinWindow CreatePin(bool recognize)
+        {
+            return new PinWindow(RenderSelection(),recognize,PointToScreen(selection.Location));
         }
         void SaveSelection()
         {
@@ -316,12 +323,12 @@ namespace SnapLite
                 overlay.Down(null,new MouseEventArgs(MouseButtons.Left,1,5,5,0));
                 overlay.Move(null,new MouseEventArgs(MouseButtons.Left,0,740,170,0));
                 overlay.Up(null,new MouseEventArgs(MouseButtons.Left,1,740,170,0));
-                bool selected=overlay.Visible&&overlay.bar.Visible&&overlay.selection.Width==735;
+                bool selected=overlay.Visible&&overlay.bar.Visible&&overlay.selection.Width==735&&overlay.bar.Items[0].Available;
                 using(var crop=overlay.RenderSelection())
                 {
                     int ms;string err;var items=LocalOcr.RecognizeItems(crop,out ms,out err);
                     if(items==null)throw new InvalidOperationException(err);
-                    using(var pin=new PinWindow(new Bitmap(crop),false))
+                    using(var pin=overlay.CreatePin(false))
                     {
                         pin.Show();bool copied=pin.TestSelectionCopy(items,out string actual);
                         detail="overlay_retained="+selected+"\ncrop_width="+crop.Width+"\npin_visible="+pin.Visible+"\nselected_text="+actual+"\nclipboard_selection="+copied;
