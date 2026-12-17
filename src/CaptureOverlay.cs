@@ -22,6 +22,10 @@ namespace SnapLite
         readonly ToolStrip bar;
         readonly ToolStripLabel status;
         float toolbarScale;
+        static string saveDirectory=Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
+        static int saveFormat=1;
+        static readonly string SavePrefs=System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SnapLite","save-preferences.txt");
+        static bool prefsLoaded;
         readonly Dictionary<ToolStripItem,string> iconNames=new Dictionary<ToolStripItem,string>();
         Tool tool=Tool.Select;
         Color color=Color.Red;
@@ -42,13 +46,13 @@ namespace SnapLite
             Font=new Font("Microsoft YaHei UI",9f);
             bar=new ToolStrip{Dock=DockStyle.None,GripStyle=ToolStripGripStyle.Hidden,AutoSize=false,CanOverflow=false,LayoutStyle=ToolStripLayoutStyle.HorizontalStackWithOverflow,
                 BackColor=Color.White,Renderer=new UiStyle.Renderer(),Visible=false,Padding=new Padding(3)};
-            AddTool(Tool.Select,"选区","↔");AddTool(Tool.Rectangle,"矩形","□");AddTool(Tool.Ellipse,"椭圆","○");
+            AddTool(Tool.Select,"选区","↔");bar.Items.Add(new ToolStripSeparator());AddTool(Tool.Rectangle,"矩形","□");AddTool(Tool.Ellipse,"椭圆","○");
             AddTool(Tool.Arrow,"箭头","↗");AddTool(Tool.Pen,"画笔","✎");AddTool(Tool.Highlight,"荧光笔","▰");
             AddTool(Tool.Mosaic,"马赛克","▦");AddTool(Tool.Text,"文字","T");
             Add("颜色","●",ChooseColor);Add("撤销","↶",Undo);
             bar.Items.Add(new ToolStripSeparator());
             Add("取字","取字",CopyText);Add("贴图","贴图",PinSelection);Add("保存","保存",SaveSelection);Add("取消","×",Close);Add("复制","✓",CopySelection);
-            status=new ToolStripLabel{ForeColor=Color.DimGray};status.TextChanged+=(a,b)=>{if(!selection.IsEmpty)LayoutBar();};bar.Items.Add(status);
+            status=new ToolStripLabel{ForeColor=Color.DimGray};status.TextChanged+=(a,b)=>Invalidate();
             Controls.Add(bar);
             MouseDown+=Down;MouseMove+=OnPointerMove;MouseUp+=Up;
             MouseDoubleClick+=(a,b)=>{if(b.Button==MouseButtons.Left&&tool==Tool.Select&&selection.Contains(b.Location))CopySelection();};
@@ -66,7 +70,7 @@ namespace SnapLite
         {
             var b=new ToolStripButton{ToolTipText=name,AccessibleName=name,DisplayStyle=ToolStripItemDisplayStyle.Image,ImageScaling=ToolStripItemImageScaling.None,AutoSize=false,Margin=new Padding(0),AutoToolTip=false,CheckOnClick=false,Checked=kind==Tool.Select,Tag=kind};
             iconNames.Add(b,name);
-            b.Click+=(s,e)=>{CommitText();tool=kind;foreach(ToolStripItem item in bar.Items)if(item is ToolStripButton btn&&btn.Tag is Tool t)btn.Checked=t==kind;Cursor=kind==Tool.Text?Cursors.IBeam:Cursors.Cross;};
+            b.Click+=(s,e)=>{CommitText();tool=kind;foreach(ToolStripItem item in bar.Items)if(item is ToolStripButton btn&&btn.Tag is Tool t)btn.Checked=t==kind;toolbarScale=0;LayoutBar();Cursor=kind==Tool.Text?Cursors.IBeam:Cursors.Cross;};
             bar.Items.Add(b);
         }
         void ChooseColor(){using(var dlg=new ColorDialog{Color=color})if(dlg.ShowDialog(this)==DialogResult.OK){color=dlg.Color;toolbarScale=0;LayoutBar();}}
@@ -86,31 +90,34 @@ namespace SnapLite
             var monitor=Screen.FromPoint(anchor).Bounds;monitor.Offset(-Left,-Top);
             float scale=UiStyle.Scale(anchor);
             // Constrain icon density on narrow displays, but regenerate vectors at actual pixel size.
-            float fit=Math.Min(scale,Math.Max(.8f,(monitor.Width-16)/480f));
+            float fit=Math.Min(scale,Math.Max(.6f,(monitor.Width-20)/524f));
             if(Math.Abs(toolbarScale-fit)>.001f)ConfigureToolbar(fit);
-            int width=bar.Padding.Horizontal+2,height=UiStyle.Px(34,fit);
+            int width=bar.Padding.Horizontal+2,height=UiStyle.Px(38,fit);
             foreach(ToolStripItem item in bar.Items)
             {
-                if(item==status){status.Available=!string.IsNullOrEmpty(status.Text);if(status.Available)width+=status.GetPreferredSize(Size.Empty).Width+4;}
-                else width+=item.Width+item.Margin.Horizontal;
+                width+=item.Width+item.Margin.Horizontal;
             }
-            bar.Size=new Size(Math.Min(monitor.Width,width),height);bar.PerformLayout();
+            bar.Size=new Size(Math.Min(monitor.Width,width),height);
+            using(var path=UiStyle.Round(new RectangleF(0,0,bar.Width,bar.Height),7*fit))
+            {var previous=bar.Region;bar.Region=new Region(path);previous?.Dispose();}
+            bar.PerformLayout();
             int gap=UiStyle.Px(7,fit);
             int x=Math.Max(monitor.Left,Math.Min(selection.Right-bar.Width,monitor.Right-bar.Width));
             int y=selection.Bottom+gap;
             if(y+bar.Height>monitor.Bottom)y=selection.Top-bar.Height-gap;
             if(y<monitor.Top)y=Math.Max(monitor.Top,selection.Bottom-bar.Height-gap);
-            bar.Location=new Point(x,y);bar.BringToFront();
+            bar.Location=new Point(x,y);bar.BringToFront();Invalidate();
         }
         void ConfigureToolbar(float scale)
         {
             toolbarScale=scale;
-            int size=UiStyle.Px(30,scale),iconSize=UiStyle.Px(20,scale);
-            bar.Padding=new Padding(UiStyle.Px(3,scale),UiStyle.Px(2,scale),UiStyle.Px(3,scale),UiStyle.Px(2,scale));
+            int size=UiStyle.Px(32,scale),iconSize=UiStyle.Px(20,scale);
+            bar.Padding=new Padding(UiStyle.Px(4,scale),UiStyle.Px(3,scale),UiStyle.Px(4,scale),UiStyle.Px(3,scale));
+            bar.Tag=scale;
             foreach(var kv in iconNames)
             {
                 var item=kv.Key;var old=item.Image;
-                Color ink=kv.Value=="颜色"?color:kv.Value=="取消"?Color.FromArgb(204,65,65):kv.Value=="复制"?Color.FromArgb(24,151,90):UiStyle.Ink;
+                Color ink=kv.Value=="颜色"?color:kv.Value=="取消"?Color.FromArgb(191,72,72):kv.Value=="复制"?Color.FromArgb(24,140,85):item is ToolStripButton b&&b.Checked?UiStyle.Blue:UiStyle.Ink;
                 item.Image=UiStyle.Icon(kv.Value,iconSize,ink);item.Size=new Size(size,size);old?.Dispose();
             }
             foreach(ToolStripItem item in bar.Items)if(item is ToolStripSeparator){item.AutoSize=false;item.Size=new Size(UiStyle.Px(8,scale),size);}
@@ -291,8 +298,32 @@ namespace SnapLite
         void SaveSelection()
         {
             if(selection.IsEmpty)return;CommitText();
-            using(var dlg=new SaveFileDialog{Filter="PNG 图片|*.png",FileName="SnapLite-"+DateTime.Now.ToString("yyyyMMdd-HHmmss")+".png"})
-                if(dlg.ShowDialog(this)==DialogResult.OK)try{using(var bmp=RenderSelection())bmp.Save(dlg.FileName,ImageFormat.Png);Close();}catch(Exception ex){status.Text="保存失败";Log.Write(ex.ToString());}
+            if(!prefsLoaded)
+            {
+                prefsLoaded=true;
+                try
+                {
+                    var lines=System.IO.File.ReadAllLines(SavePrefs);
+                    if(lines.Length>0&&System.IO.Directory.Exists(lines[0]))saveDirectory=lines[0];
+                    if(lines.Length>1&&lines[1]=="2")saveFormat=2;
+                }
+                catch{}
+            }
+            using(var dlg=new SaveFileDialog{Filter="PNG 图片|*.png|JPEG 图片|*.jpg;*.jpeg",FilterIndex=saveFormat,AddExtension=true,
+                DefaultExt=saveFormat==2?"jpg":"png",InitialDirectory=saveDirectory,FileName="SnapLite-"+DateTime.Now.ToString("yyyyMMdd-HHmmss")})
+                if(dlg.ShowDialog(this)==DialogResult.OK)
+                {
+                    try
+                    {
+                        using(var bmp=RenderSelection())ExportSignature.Save(bmp,dlg.FileName);
+                        saveDirectory=System.IO.Path.GetDirectoryName(dlg.FileName);
+                        string ext=System.IO.Path.GetExtension(dlg.FileName);
+                        saveFormat=ext.Equals(".jpg",StringComparison.OrdinalIgnoreCase)||ext.Equals(".jpeg",StringComparison.OrdinalIgnoreCase)?2:1;
+                        try{System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(SavePrefs));System.IO.File.WriteAllLines(SavePrefs,new[]{saveDirectory,saveFormat.ToString()});}catch{}
+                        Close();
+                    }
+                    catch(Exception ex){status.Text="保存失败";Log.Write(ex.ToString());}
+                }
         }
         async void CopyText()
         {
@@ -318,13 +349,24 @@ namespace SnapLite
                 g.DrawImage(desktop,r,r,GraphicsUnit.Pixel);
                 var save=g.Save();g.SetClip(r);
                 foreach(var m in marks)DrawMark(g,m,false);if(preview!=null)DrawMark(g,preview,true);g.Restore(save);
-                using(var p=new Pen(Color.DodgerBlue,1.5f))g.DrawRectangle(p,r);
-                TextRenderer.DrawText(g,r.Width+" × "+r.Height,Font,new Point(r.X,Math.Max(0,r.Y-21)),Color.White,Color.FromArgb(35,35,35));
+                float dpi=UiStyle.Scale(PointToScreen(new Point(r.Right-1,r.Bottom-1)));
+                using(var p=new Pen(UiStyle.Blue,Math.Max(1,1.15f*dpi)))g.DrawRectangle(p,r);
+                string label=r.Width+" × "+r.Height+(string.IsNullOrEmpty(status.Text)?"":"  ·  "+status.Text);
+                using(var font=new Font("Segoe UI",UiStyle.Px(12,dpi),GraphicsUnit.Pixel))
+                {
+                    var textSize=TextRenderer.MeasureText(g,label,font,Size.Empty,TextFormatFlags.NoPadding);
+                    int h=UiStyle.Px(24,dpi),w=textSize.Width+UiStyle.Px(16,dpi);
+                    var badge=new Rectangle(Math.Max(0,r.Left),Math.Max(0,r.Top-h-UiStyle.Px(4,dpi)),w,h);
+                    using(var path=UiStyle.Round(badge,4*dpi))
+                    using(var brush=new SolidBrush(Color.FromArgb(225,35,41,51)))g.FillPath(brush,path);
+                    TextRenderer.DrawText(g,label,font,badge,Color.White,TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter|TextFormatFlags.NoPadding);
+                }
                 if(!selection.IsEmpty&&!selecting&&tool==Tool.Select)
                     foreach(var p in new[]{new Point(r.Left,r.Top),new Point(r.Right,r.Top),new Point(r.Left,r.Bottom),new Point(r.Right,r.Bottom),new Point(r.Left+r.Width/2,r.Top),new Point(r.Left+r.Width/2,r.Bottom),new Point(r.Left,r.Top+r.Height/2),new Point(r.Right,r.Top+r.Height/2)})
-                    {g.FillRectangle(Brushes.White,p.X-3,p.Y-3,6,6);g.DrawRectangle(Pens.DodgerBlue,p.X-3,p.Y-3,6,6);}
+                    {int d=UiStyle.Px(6,dpi);var handle=new Rectangle(p.X-d/2,p.Y-d/2,d,d);g.FillRectangle(Brushes.White,handle);using(var pen=new Pen(UiStyle.Blue,Math.Max(1,dpi)))g.DrawRectangle(pen,handle);}
             }
             if(selection.IsEmpty)Magnifier(g);
+            if(bar.Visible){var shadow=bar.Bounds;shadow.Offset(0,UiStyle.Px(2,toolbarScale));using(var path=UiStyle.Round(shadow,7*toolbarScale))using(var brush=new SolidBrush(Color.FromArgb(35,0,0,0)))g.FillPath(brush,path);}
         }
         void Magnifier(Graphics g)
         {
@@ -356,7 +398,7 @@ namespace SnapLite
                 foreach(float factor in new[]{1f,1.25f,1.5f,2f,2.5f})
                 {
                     overlay.ConfigureToolbar(factor);
-                    foreach(var item in overlay.iconNames.Keys)if(item.Image==null||item.Image.Width!=UiStyle.Px(20,factor)||item.Width!=UiStyle.Px(30,factor))dpiOk=false;
+                    foreach(var item in overlay.iconNames.Keys)if(item.Image==null||item.Image.Width!=UiStyle.Px(20,factor)||item.Width!=UiStyle.Px(32,factor))dpiOk=false;
                 }
                 overlay.LayoutBar();
                 using(var crop=overlay.RenderSelection())
@@ -367,7 +409,9 @@ namespace SnapLite
                     {
                         pin.Show();bool copied=pin.TestSelectionCopy(items,out string actual);
                         detail="overlay_retained="+selected+"\ncrop_width="+crop.Width+"\npin_visible="+pin.Visible+"\nselected_text="+actual+"\nclipboard_selection="+copied+"\nselection_repeated=True\ndpi_icon_scaling="+dpiOk;
-                        return selected&&pin.Visible&&copied&&dpiOk;
+                        bool exportOk=ExportSignature.SmokeTest();
+                        detail+="\nexport_signature_and_formats="+exportOk;
+                        return selected&&pin.Visible&&copied&&dpiOk&&exportOk;
                     }
                 }
             }
@@ -376,6 +420,7 @@ namespace SnapLite
         {
             bool release=disposing&&!disposed;if(release)disposed=true;
             if(release)foreach(var item in iconNames.Keys){var bitmap=item.Image;item.Image=null;bitmap?.Dispose();}
+            if(release)status.Dispose();
             base.Dispose(disposing);if(release)desktop.Dispose();
         }
     }

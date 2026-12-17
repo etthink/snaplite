@@ -17,7 +17,7 @@ namespace SnapLite
             return 1f;
         }
         internal static int Px(float n,float scale)=>Math.Max(1,(int)Math.Round(n*scale));
-        internal static readonly Color Ink=Color.FromArgb(55,61,70),Blue=Color.FromArgb(50,112,229);
+        internal static readonly Color Ink=Color.FromArgb(78,84,94),Blue=Color.FromArgb(45,111,231);
         internal static GraphicsPath Round(RectangleF r,float radius)
         {
             var path=new GraphicsPath();float d=Math.Min(radius*2,Math.Min(r.Width,r.Height));
@@ -38,7 +38,7 @@ namespace SnapLite
         {
             var image=new Bitmap(size,size,System.Drawing.Imaging.PixelFormat.Format32bppArgb);
             using(var g=Graphics.FromImage(image))
-            using(var p=new Pen(color,1.65f))
+            using(var p=new Pen(color,1.6f))
             using(var brush=new SolidBrush(color))
             {
                 g.SmoothingMode=SmoothingMode.AntiAlias;g.PixelOffsetMode=PixelOffsetMode.HighQuality;
@@ -57,9 +57,9 @@ namespace SnapLite
                     case "马赛克":for(int y=0;y<3;y++)for(int x=0;x<3;x++){if((x+y)%2==0)g.FillRectangle(brush,4+x*5.5f,4+y*5.5f,4.5f,4.5f);else g.DrawRectangle(p,4+x*5.5f,4+y*5.5f,4.5f,4.5f);}break;
                     case "文字":L(5,5,19,5);L(12,5,12,19);L(8,19,16,19);break;
                     case "颜色":g.FillEllipse(brush,5,5,14,14);using(var q=new Pen(Color.FromArgb(130,135,145),.7f))g.DrawEllipse(q,4.5f,4.5f,15,15);break;
-                    case "撤销":Poly(P(8,6),P(4,10),P(8,14));g.DrawArc(p,4,9,15,12,270,180);break;
+                    case "撤销":Poly(P(8,5),P(4,9),P(8,13));using(var path=new GraphicsPath()){path.StartFigure();path.AddBezier(4,9,12,9,20,6,20,14);path.AddBezier(20,14,20,19,16,20,12,20);g.DrawPath(p,path);}break;
                     case "取字":Poly(P(4,9),P(4,4),P(9,4));Poly(P(15,4),P(20,4),P(20,9));Poly(P(20,15),P(20,20),P(15,20));Poly(P(9,20),P(4,20),P(4,15));L(8,9,16,9);L(8,12,16,12);L(8,15,13,15);break;
-                    case "贴图":Poly(P(12,4),P(20,12),P(16,13),P(14,18),P(6,10),P(11,8),P(12,4));L(10,14,4,20);break;
+                    case "贴图":Poly(P(13,3),P(21,11),P(18,13),P(15,13),P(13,18),P(6,11),P(11,9),P(11,6),P(13,3));L(9.5f,14.5f,4,20);break;
                     case "保存":Poly(P(5,4),P(16,4),P(20,8),P(20,20),P(4,20),P(4,4),P(5,4));g.DrawRectangle(p,8,4,7,6);g.DrawRectangle(p,8,14,8,6);break;
                     case "取消":L(6,6,18,18);L(18,6,6,18);break;
                     case "复制":Poly(P(4,12),P(9,17),P(20,6));break;
@@ -70,17 +70,18 @@ namespace SnapLite
         internal sealed class Renderer : ToolStripRenderer
         {
             protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
-            {e.Graphics.Clear(Color.White);Panel(e.Graphics,new Rectangle(Point.Empty,e.ToolStrip.Size),Color.White,1);}
+            {float scale=e.ToolStrip.Tag is float f?f:1f;e.Graphics.Clear(Color.White);Panel(e.Graphics,new Rectangle(Point.Empty,e.ToolStrip.Size),Color.White,1.4f*scale); }
             protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e){}
             protected override void OnRenderButtonBackground(ToolStripItemRenderEventArgs e)
             {
                 var b=e.Item as ToolStripButton;if(b==null||(!b.Selected&&!b.Checked&&!b.Pressed))return;
-                using(var path=Round(new RectangleF(1,1,b.Width-2,b.Height-2),4))
-                using(var brush=new SolidBrush(b.Checked||b.Pressed?Color.FromArgb(222,234,254):Color.FromArgb(239,242,247)))
+                float scale=e.ToolStrip.Tag is float f?f:1f;int inset=Px(2,scale);
+                using(var path=Round(new RectangleF(inset,inset,b.Width-inset*2,b.Height-inset*2),5*scale))
+                using(var brush=new SolidBrush(b.Checked||b.Pressed?Color.FromArgb(229,239,255):Color.FromArgb(242,244,248)))
                 {e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;e.Graphics.FillPath(brush,path);}
             }
             protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
-            {using(var pen=new Pen(Color.FromArgb(222,226,233)))e.Graphics.DrawLine(pen,e.Item.Width/2,6,e.Item.Width/2,e.Item.Height-6);}
+            {float scale=e.ToolStrip.Tag is float f?f:1f;int inset=Px(7,scale);using(var pen=new Pen(Color.FromArgb(226,230,236)))e.Graphics.DrawLine(pen,e.Item.Width/2,inset,e.Item.Width/2,e.Item.Height-inset); }
         }
     }
 }
